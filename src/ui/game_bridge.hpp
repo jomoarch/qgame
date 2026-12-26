@@ -1,0 +1,152 @@
+#pragma once
+// Qt 桥接层：把 client::GameSession 的状态与事件转成 QML 可绑定的属性 /
+// 可调用方法。
+//
+// 设计要点：
+//   * 会话回调可能来自网络 IO 线程，也可能来自调用线程（本地操作同步回调）；
+//     所有回调统一经 dispatch 投递到桥接对象所在线程（UI
+//     线程）后才修改状态、发信号。
+//   * 设置（服务器地址 + 自己的名称）保存在 exe 同目录 qgame_settings.ini；
+//     改名称立即生效（已连接时发
+//     rename，不重连），改服务器地址立即重连并刷新房间列表。
+//   * board
+//   属性是给界面用的只读视图：快照字段（turn/status/winner/pawns/wallsLeft/walls）
+//     + 我方全部合法移动落点 legal（仅在 canAct 时非空）+ 每个墙的归属
+//     owner（分色显示）。 规则判定仍全部走 C++
+//     内核：界面放墙前的绿/红预览也调用 checkWall（内核 can_place_wall）。
+#include <QObject>
+#include <QString>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <functional>
+#include <string>
+
+#include "client/game_session.hpp"
+#include "game/quoridor.hpp"
+
+class GameBridge : public QObject {
+  Q_OBJECT
+  Q_PROPERTY(QString myName READ myName NOTIFY myNameChanged)
+  Q_PROPERTY(QString server READ server NOTIFY serverChanged)
+  Q_PROPERTY(bool hasServer READ hasServer NOTIFY serverChanged)
+  Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
+  Q_PROPERTY(bool connecting READ connecting NOTIFY connectionChanged)
+  Q_PROPERTY(QVariantList rooms READ rooms NOTIFY roomsChanged)
+  Q_PROPERTY(bool inRoom READ inRoom NOTIFY roomChanged)
+  Q_PROPERTY(int roomId READ roomId NOTIFY roomChanged)
+  Q_PROPERTY(QString roomName READ roomName NOTIFY roomChanged)
+  Q_PROPERTY(
+      int roomRole READ roomRole NOTIFY roomChanged) // 0 无 / 1 玩家 / 2 观战
+  Q_PROPERTY(int mySeat READ mySeat NOTIFY roomChanged) // 玩家座位 0/1，否则 -1
+  Q_PROPERTY(bool started READ started NOTIFY roomChanged)
+  Q_PROPERTY(QString seat0Name READ seat0Name NOTIFY roomChanged)
+  Q_PROPERTY(QString seat1Name READ seat1Name NOTIFY roomChanged)
+  Q_PROPERTY(QVariantList observers READ observers NOTIFY roomChanged)
+  Q_PROPERTY(QVariantMap board READ board NOTIFY boardChanged)
+  Q_PROPERTY(bool canAct READ canAct NOTIFY boardChanged)
+  Q_PROPERTY(QString lastMoveText READ lastMoveText NOTIFY lastMoveChanged)
+  Q_PROPERTY(QString settingsPath READ settingsPath CONSTANT)
+
+public:
+  explicit GameBridge(QObject *parent = nullptr);
+  ~GameBridge() override;
+
+  QString myName() const { return name_; }
+  QString server() const { return server_; }
+  bool hasServer() const { return !server_.isEmpty(); }
+  bool connected() const { return connected_; }
+  bool connecting() const { return connecting_; }
+  QVariantList rooms() const { return rooms_; }
+  bool inRoom() const { return inRoom_; }
+  int roomId() const { return session_.room_id(); }
+  QString roomName() const { return roomName_; }
+  int roomRole() const { return roomRole_; }
+  int mySeat() const { return mySeat_; }
+  bool started() const { return started_; }
+  QString seat0Name() const { return seat0Name_; }
+  QString seat1Name() const { return seat1Name_; }
+  QVariantList observers() const { return observers_; }
+  QVariantMap board() const { return board_; }
+  bool canAct() const { return canAct_; }
+  QString lastMoveText() const { return lastMoveText_; }
+  QString settingsPath() const { return settingsPath_; }
+
+  // 保存设置：返回空串表示成功，否则是给用户看的错误提示。
+  // 名称变了：立即更新并通知服务器（已连接时 rename，不重连）；
+  // 服务器地址变了：静默断开旧连接，立即重连并刷新房间列表。
+  Q_INVOKABLE QString applySettings(const QString &server, const QString &name);
+  Q_INVOKABLE void reconnect();
+  Q_INVOKABLE void refreshRooms();
+  Q_INVOKABLE void createRoom();
+  Q_INVOKABLE void joinRoom(int roomId, bool asObserver);
+  Q_INVOKABLE void leaveRoom();
+
+  // 本地操作（仅当自己是玩家、对局已开始、轮到自己且合法时才生效）
+  Q_INVOKABLE bool movePawn(int x, int y);
+  Q_INVOKABLE bool placeWall(int x, int y, int dir);
+  Q_INVOKABLE bool resign();
+  Q_INVOKABLE bool restart();
+
+  // 给界面做放墙预览：只用内核校验，不修改状态（也不要求轮到自己时才调用；失败带原因）。
+  // 返回 {"ok": bool, "why": 失败原因}
+  Q_INVOKABLE QVariantMap checkWall(int x, int y, int dir);
+  // 让 QML 侧也能发统一提示条
+  Q_INVOKABLE void notifyToast(const QString &text);
+
+signals:
+  void myNameChanged();
+  void serverChanged();
+  void connectionChanged();
+  void roomsChanged();
+  void roomChanged();
+  void boardChanged();
+  void lastMoveChanged();
+  void toast(const QString &text);
+  // 新对局 / 重开 /
+  // 观战快照载入：界面应当重置本地交互状态（模式、板子方向、中转状态等）
+  void gameReset();
+
+private:
+  void dispatch(std::function<void()> fn);
+
+  void loadSettings();
+  void saveSettings();
+  void connectToServer();
+
+  void handleConnected();
+  void handleDisconnected(const std::string &reason);
+  void handleRooms(const std::string &text);
+  void handleRoom(const std::string &text);
+  void handleGameStart();
+  void handleAction(int seat, const std::string &actionJson);
+  void handleSnapshot(const std::string &snapshotJson);
+  void clearRoomState();
+  void refreshBoard();
+  QString seatName(int seat) const;
+
+  client::GameSession session_;
+  quoridor::Game boardCopy_; // 同步会话快照的本地副本：算合法落点 / 墙预判
+
+  QString settingsPath_;
+  QString server_;
+  QString name_;
+  bool connected_ = false;
+  bool connecting_ = false;
+  QVariantList rooms_;
+
+  bool inRoom_ = false;
+  QString roomName_;
+  int roomRole_ = 0;
+  int mySeat_ = -1;
+  bool started_ = false;
+  bool roomPlaying_ =
+      false; // 服务器房间状态里的 playing（观战者据此判断是否开局）
+  QString seat0Name_;
+  QString seat1Name_;
+  QVariantList observers_;
+  QString lastMoveText_;
+
+  QVariantMap board_;
+  bool canAct_ = false;
+};

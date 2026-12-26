@@ -1,0 +1,507 @@
+// Qt Quick 界面集成测试：真实起一个 GameServer，用 GameBridge + Main.qml
+// 当作玩家 Alice， 再用一个 GameSession 当作对手 Bob，通过键盘 /
+// 鼠标事件驱动棋盘界面并断言：
+//   * 键盘走子、相邻对方中转（先到对方格再到落点）、跳回原位撤回；
+//   * 空格切换移动/放板子、T
+//   切换横竖、鼠标最近十字点预览（绿=可行/红=不可行）与放置；
+//   * 蓝/橙墙归属、认输、重开重置（模式/朝向/棋盘），并输出各阶段截图（build-ui/shots）。
+#include <QtTest>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QImage>
+#include <QKeyEvent>
+#include <QPointF>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickWindow>
+
+#include <memory>
+
+#include "client/game_session.hpp"
+#include "server/game_server.hpp"
+#include "ui/game_bridge.hpp"
+
+template <typename F> static bool waitFor(F cond, int timeoutMs = 5000) {
+  QElapsedTimer t;
+  t.start();
+  while (t.elapsed() < timeoutMs) {
+    if (cond())
+      return true;
+    QTest::qWait(15);
+  }
+  return cond();
+}
+
+static QPoint pawnAt(GameBridge &g, int seat) {
+  const QVariantList pawns = g.board().value(QStringLiteral("pawns")).toList();
+  const QVariantList p = pawns.value(seat).toList();
+  return QPoint(p.value(0).toInt(), p.value(1).toInt());
+}
+
+// 沿可视树查找对象（ListView / Repeater 的 delegate 不一定挂在窗口的 QObject
+// 子树下）
+static QQuickItem *findByObjectName(QQuickItem *root, const QString &name) {
+  if (!root)
+    return nullptr;
+  if (root->objectName() == name)
+    return root;
+  const QList<QQuickItem *> kids = root->childItems();
+  for (QQuickItem *c : kids) {
+    if (QQuickItem *r = findByObjectName(c, name))
+      return r;
+  }
+  return nullptr;
+}
+
+static QVariantList wallsOf(GameBridge &g) {
+  return g.board().value(QStringLiteral("walls")).toList();
+}
+
+// 与 BoardView.qml 保持一致的几何换算
+struct Geom {
+  double S, pad, gap, cell, wt;
+  explicit Geom(QQuickItem *bv) {
+    S = qMin(bv->width(), bv->height());
+    pad = S * 0.040;
+    gap = S * 0.0185;
+    cell = (S - 2 * pad - 8 * gap) / 9.0;
+    wt = qMax(4.0, gap * 0.74);
+  }
+  QPointF cellCenter(int x, int y) const {
+    return QPointF(pad + x * (cell + gap) + cell / 2.0,
+                   pad + y * (cell + gap) + cell / 2.0);
+  }
+  QPointF cross(int x, int y) const {
+    return QPointF(pad + x * (cell + gap) + cell + gap / 2.0,
+                   pad + y * (cell + gap) + cell + gap / 2.0);
+  }
+};
+
+class UiTest : public QObject {
+  Q_OBJECT
+
+private:
+  std::unique_ptr<server::GameServer> server_;
+  quint16 port_ = 47821;
+  QString shotDir_;
+  QString iniPath_;
+
+  void shot(QQuickWindow *win, const QString &name) {
+    const QImage img = win->grabWindow();
+    QVERIFY2(!img.isNull(), qPrintable(name));
+    QVERIFY2(img.save(shotDir_ + QLatin1Char('/') + name), qPrintable(name));
+    qInfo().noquote() << "saved shot" << name << img.size();
+  }
+
+  // 把局部坐标点转换到窗口坐标后发送鼠标移动
+  void moveTo(QQuickWindow *win, QQuickItem *bv, const QPointF &local) {
+    const QPoint pt = bv->mapToScene(local).toPoint();
+    QTest::mouseMove(win, pt);
+    QTest::qWait(80);
+  }
+  void clickAt(QQuickWindow *win, QQuickItem *bv, const QPointF &local) {
+    const QPoint pt = bv->mapToScene(local).toPoint();
+    QTest::mouseMove(win, pt);
+    QTest::qWait(50);
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier, pt);
+    QTest::qWait(40);
+  }
+
+  // 键盘优先走真实窗口事件；若平台无法激活窗口则直接发给棋盘项（同样走 Keys
+  // 处理链）
+  void pressKey(QQuickWindow *win, QQuickItem *bv, Qt::Key key) {
+    if (win->activeFocusItem() == bv) {
+      QTest::keyClick(win, key);
+    } else {
+      QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+      QCoreApplication::sendEvent(bv, &press);
+      QKeyEvent rel(QEvent::KeyRelease, key, Qt::NoModifier);
+      QCoreApplication::sendEvent(bv, &rel);
+    }
+    QTest::qWait(30);
+  }
+
+private slots:
+  void initTestCase() {
+    shotDir_ = QDir(QCoreApplication::applicationDirPath())
+                   .filePath(QStringLiteral("shots"));
+    QDir().mkpath(shotDir_);
+    iniPath_ = QDir(QCoreApplication::applicationDirPath())
+                   .filePath(QStringLiteral("qgame_settings.ini"));
+    QFile::remove(iniPath_); // 避免旧设置自动连接干扰
+  }
+
+  void cleanupTestCase() { QFile::remove(iniPath_); }
+
+  void fullFlow() {
+    // 1) 起服务器（端口被占就依次往后试）
+    server_ = std::make_unique<server::GameServer>();
+    // 固定先手为座位 0（Alice），让下面按固定顺序的键盘/鼠标脚本可复现
+    server_->set_first_seat_override(0);
+    std::string err;
+    bool startedServer = false;
+    for (int i = 0; i < 20 && !startedServer; ++i) {
+      startedServer =
+          server_->start(static_cast<std::uint16_t>(port_ + i), &err);
+      if (startedServer)
+        port_ = static_cast<quint16>(port_ + i);
+    }
+    QVERIFY2(startedServer, err.c_str());
+
+    // 2) 桥接层 + QML 引擎
+    GameBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("game"), &bridge);
+    engine.load(QUrl(QStringLiteral("qrc:/ui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml 加载失败");
+    auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(win);
+    QVERIFY(QTest::qWaitForWindowExposed(win));
+    win->requestActivate();
+    const bool active = QTest::qWaitForWindowActive(win, 3000);
+    qInfo() << "window active:" << active;
+    QTest::qWait(250);
+    shot(win, QStringLiteral("01_lobby_disconnected.png"));
+
+    // 3)
+    // 点右上角设置按钮：弹窗里先填非法地址应报错且不关闭，再填正确地址与名称保存
+    // -> 立即连接
+    auto *settingsBtn =
+        win->findChild<QQuickItem *>(QStringLiteral("settingsButton"));
+    auto *dlg = win->findChild<QQuickItem *>(QStringLiteral("settingsDialog"));
+    auto *serverInput =
+        win->findChild<QQuickItem *>(QStringLiteral("serverInput"));
+    auto *nameInput = win->findChild<QQuickItem *>(QStringLiteral("nameInput"));
+    QVERIFY2(settingsBtn && dlg && serverInput && nameInput,
+             "找不到设置弹窗相关对象");
+    const QPointF gearLocal(settingsBtn->width() / 2,
+                            settingsBtn->height() / 2);
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      settingsBtn->mapToScene(gearLocal).toPoint());
+    QTest::qWait(150);
+    QVERIFY2(dlg->isVisible(), "点击设置按钮后设置弹窗应可见");
+    shot(win, QStringLiteral("01b_settings_dialog.png"));
+
+    const QString addr = QStringLiteral("127.0.0.1:") + QString::number(port_);
+    serverInput->setProperty("text", QStringLiteral("bad-address"));
+    nameInput->setProperty("text", QStringLiteral("alice"));
+    QMetaObject::invokeMethod(dlg, "submit");
+    QTest::qWait(80);
+    QVERIFY2(dlg->isVisible(), "非法服务器地址时弹窗不应关闭");
+    QVERIFY2(!dlg->property("errorText").toString().isEmpty(),
+             "非法地址应显示错误提示");
+    QVERIFY(!bridge.connected());
+    shot(win, QStringLiteral("01c_settings_error.png"));
+
+    serverInput->setProperty("text", addr);
+    QMetaObject::invokeMethod(dlg, "submit");
+    QTest::qWait(120);
+    QVERIFY2(!dlg->isVisible(), "保存合法设置后弹窗应关闭");
+    QCOMPARE(bridge.server(), addr);
+    QCOMPARE(bridge.myName(), QStringLiteral("alice"));
+    QVERIFY2(waitFor([&] { return bridge.connected(); }), "连接服务器超时");
+    QVERIFY(waitFor([&] { return bridge.rooms().isEmpty(); }));
+
+    // 4) 创建房间（Alice 自动成为座位 0）
+    bridge.createRoom();
+    QVERIFY2(waitFor([&] { return bridge.inRoom(); }), "进入房间超时");
+    QCOMPARE(bridge.roomRole(), 1);
+    QVERIFY(waitFor([&] { return bridge.roomName().length() > 0; }));
+    QTest::qWait(200);
+    shot(win, QStringLiteral("02_room_waiting.png"));
+
+    // 5) Bob 加入 -> 开局
+    client::GameSession bob;
+    bob.connect("127.0.0.1", port_, "bob");
+    QVERIFY2(waitFor([&] { return bob.is_connected(); }), "bob 连接超时");
+    bob.join_room(bridge.roomId(), false);
+    QVERIFY2(waitFor([&] { return bridge.started() && bob.game_started(); }),
+             "开局超时");
+    QVERIFY(
+        waitFor([&] { return bridge.seat1Name() == QStringLiteral("bob"); }));
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
+    QCOMPARE(pawnAt(bridge, 1), QPoint(4, 8));
+    QVERIFY(bridge.canAct());
+    QTest::qWait(350);
+
+    auto *bv = win->findChild<QQuickItem *>(QStringLiteral("boardView"));
+    QVERIFY2(bv, "找不到 boardView");
+    bv->forceActiveFocus();
+    QTest::qWait(60);
+    qInfo() << "window active:" << win->isActive()
+            << "focus is boardView:" << (win->activeFocusItem() == bv)
+            << "board side:" << bv->width();
+    shot(win, QStringLiteral("03_game_start.png"));
+
+    // 6) 键盘走子：D 让 Alice (4,0)->(5,0)
+    pressKey(win, bv, Qt::Key_D);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 0));
+    QVERIFY2(waitFor([&] {
+               const auto s = bob.snapshot_json();
+               return s.find("\"pawns\":[[5,0],[4,8]]") != std::string::npos;
+             }),
+             "bob 未同步 alice 的移动");
+
+    // 7) 交替走到相邻：alice (5,0)->(5,4)，bob (4,8)->(5,5)
+    auto bobMove = [&](int x, int y) {
+      QVERIFY2(
+          bob.move(x, y),
+          qPrintable(QStringLiteral("bob 走子失败 (%1,%2)").arg(x).arg(y)));
+      QVERIFY2(waitFor([&] { return pawnAt(bridge, 1) == QPoint(x, y); }),
+               "alice 未同步 bob 的移动");
+      QTest::qWait(30);
+    };
+    bobMove(5, 8);
+    pressKey(win, bv, Qt::Key_S);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 1));
+    bobMove(5, 7);
+    pressKey(win, bv, Qt::Key_S);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 2));
+    bobMove(5, 6);
+    pressKey(win, bv, Qt::Key_S);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 3));
+    bobMove(5, 5);
+    pressKey(win, bv, Qt::Key_S);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4));
+    QVERIFY(waitFor([&] { return !bridge.canAct(); })); // 轮到 bob
+
+    // Bob 放一面横墙 (7,7) 过渡回合（橙色墙）
+    QVERIFY2(bob.place_wall(7, 7, 0), "bob 放墙失败");
+    QVERIFY2(waitFor([&] { return wallsOf(bridge).size() == 1; }),
+             "alice 未同步 bob 的墙");
+    QVERIFY(bridge.canAct());
+    {
+      const QVariantList w = wallsOf(bridge).first().toList();
+      QCOMPARE(w.value(0).toInt(), 7);
+      QCOMPARE(w.value(1).toInt(), 7);
+      QCOMPARE(w.value(2).toInt(), 0);
+      QCOMPARE(w.value(3).toInt(), 1); // 座位 1 -> 橙色
+    }
+    QTest::qWait(250);
+
+    // 8) 相邻对方：按 S 踩上 bob（中转），按 W 撤回，再按 S 中转、按 D 侧跳到
+    // (6,5)
+    pressKey(win, bv, Qt::Key_S);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4)); // 还没真正移动
+    QVERIFY2(bv->property("transit").toBool(), "按 S 应进入中转状态");
+    QVERIFY2(bv->property("hint").toString().contains(QStringLiteral("中转")),
+             "中转提示缺失");
+    QTest::qWait(250);
+    shot(win, QStringLiteral("04_transit.png"));
+
+    pressKey(win, bv, Qt::Key_W);
+    QVERIFY2(!bv->property("transit").toBool(), "按回原位应撤回中转");
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4));
+    QCOMPARE(bv->property("hint").toString(), QStringLiteral("已撤回，未移动"));
+
+    pressKey(win, bv, Qt::Key_S);
+    QVERIFY(bv->property("transit").toBool());
+    pressKey(win, bv, Qt::Key_D); // (5,5) 的右侧落点 (6,5)
+    QCOMPARE(pawnAt(bridge, 0), QPoint(6, 5));
+    // 两段动画：第一段先到对方格 (5,5)，第二段再到 (6,5)
+    QVERIFY2(bv->property("viaActive").toBool(), "应处于两段动画中");
+    QCOMPARE(bv->property("p0x").toReal(), 5.0);
+    QCOMPARE(bv->property("p0y").toReal(), 5.0);
+    shot(win, QStringLiteral("05_via_mid.png"));
+    QVERIFY2(waitFor([&] { return !bv->property("viaActive").toBool(); }, 2000),
+             "两段动画未结束");
+    QCOMPARE(bv->property("p0x").toReal(), 6.0);
+    QCOMPARE(bv->property("p0y").toReal(), 5.0);
+    QVERIFY2(waitFor([&] {
+               return bob.snapshot_json().find("\"pawns\":[[6,5],[5,5]]") !=
+                      std::string::npos;
+             }),
+             "bob 未同步跳跃结果");
+    QVERIFY(waitFor([&] { return !bridge.canAct(); }));
+
+    // Bob 走一步 (5,5)->(5,6)，轮到 Alice 放板子
+    bobMove(5, 6);
+    QVERIFY(bridge.canAct());
+    QTest::qWait(200);
+
+    // 9) 放板子：空格切换，T 切横竖，鼠标找最近十字点
+    QCOMPARE(bv->property("mode").toInt(), 0);
+    pressKey(win, bv, Qt::Key_Space);
+    QCOMPARE(bv->property("mode").toInt(), 1);
+    QCOMPARE(bv->property("wallDir").toInt(), 0); // 开局默认横向
+    pressKey(win, bv, Qt::Key_T);
+    QCOMPARE(bv->property("wallDir").toInt(), 1);
+    pressKey(win, bv, Qt::Key_T);
+    QCOMPARE(bv->property("wallDir").toInt(), 0);
+
+    const Geom geo(bv);
+    // 最近十字点 (0,0)，横向 -> 可行（绿色）
+    moveTo(win, bv, geo.cross(0, 0));
+    QVERIFY2(bv->property("previewActive").toBool(),
+             "鼠标在棋盘内应显示板子预览");
+    QCOMPARE(bv->property("previewX").toInt(), 0);
+    QCOMPARE(bv->property("previewY").toInt(), 0);
+    QVERIFY2(bv->property("previewOk").toBool(),
+             qPrintable(bv->property("previewWhy").toString()));
+    QCOMPARE(bv->property("hintKind").toInt(), 1);
+    QCOMPARE(bv->property("hint").toString(), QStringLiteral("点击放置横墙"));
+    shot(win, QStringLiteral("06_wall_preview_green.png"));
+
+    // 点击放置：蓝墙出现在 (0,0,0)，归属座位 0
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      bv->mapToScene(geo.cross(0, 0)).toPoint());
+    QTest::qWait(60);
+    QVERIFY2(waitFor([&] { return wallsOf(bridge).size() == 2; }),
+             "Alice 的墙未落下");
+    {
+      // 快照按位图顺序排列，按坐标找 Alice 的墙并检查归属颜色（座位 0 -> 蓝色）
+      bool foundAliceWall = false;
+      const QVariantList ws = wallsOf(bridge);
+      for (const QVariant &v : ws) {
+        const QVariantList w = v.toList();
+        if (w.value(0).toInt() == 0 && w.value(1).toInt() == 0) {
+          QCOMPARE(w.value(2).toInt(), 0);
+          QCOMPARE(w.value(3).toInt(), 0);
+          foundAliceWall = true;
+        }
+      }
+      QVERIFY2(foundAliceWall, "未找到 Alice 的蓝墙 (0,0,0,0)");
+    }
+    QVERIFY(waitFor([&] { return !bridge.canAct(); })); // 轮到 bob
+    QTest::qWait(300);
+    shot(win, QStringLiteral("07_wall_placed.png"));
+
+    // Bob 也放一面墙（橙色），再看 Alice 的预览（此时不是她的回合 ->
+    // 红色不可行）
+    QVERIFY2(bob.place_wall(0, 6, 1), "bob 放墙失败");
+    QVERIFY2(waitFor([&] { return wallsOf(bridge).size() == 3; }),
+             "alice 未同步 bob 第二面墙");
+    QVERIFY(bridge.canAct());
+    // 相邻的十字点 (1,0) 横向与已放下的 H(0,0) 共享格边 -> 不可行（红色）
+    moveTo(win, bv, geo.cross(1, 0));
+    QVERIFY(bv->property("previewActive").toBool());
+    QCOMPARE(bv->property("previewX").toInt(), 1);
+    QCOMPARE(bv->property("previewY").toInt(), 0);
+    QVERIFY2(!bv->property("previewOk").toBool(), "重叠墙应判定不可行");
+    QVERIFY(!bv->property("previewWhy").toString().isEmpty());
+    QCOMPARE(bv->property("hintKind").toInt(), 2);
+    shot(win, QStringLiteral("08_wall_preview_red.png"));
+
+    // 鼠标移出棋盘：预览消失
+    QTest::mouseMove(win, QPoint(3, 3));
+    QTest::qWait(100);
+    QVERIFY2(!bv->property("previewActive").toBool(),
+             "鼠标离开棋盘后应隐藏板子");
+
+    // 空格切回移动状态
+    pressKey(win, bv, Qt::Key_Space);
+    QCOMPARE(bv->property("mode").toInt(), 0);
+
+    // 10) 认输 -> 对局结束
+    QVERIFY2(bob.resign(), "bob 认输失败");
+    QVERIFY2(waitFor([&] {
+               return bridge.board().value(QStringLiteral("status")).toInt() ==
+                      1;
+             }),
+             "alice 未收到结束状态");
+    QCOMPARE(bridge.board().value(QStringLiteral("winner")).toInt(), 0);
+    QVERIFY(!bridge.canAct());
+    QTest::qWait(250);
+    shot(win, QStringLiteral("09_finished.png"));
+
+    // 11) 重开需双方确认：Alice 单方点「重开」不重置，Bob 也点后才重开，
+    // 棋盘 / 模式 / 板子朝向全部重置
+    QVERIFY2(bridge.restart(), "重开请求失败");
+    QTest::qWait(300);
+    QVERIFY2(bridge.board().value(QStringLiteral("status")).toInt() == 1 &&
+                 wallsOf(bridge).size() == 3,
+             "单方请求重开不应重置棋盘");
+    QVERIFY2(bob.restart(), "bob 同意重开失败");
+    QVERIFY2(waitFor([&] {
+               return bridge.started() && wallsOf(bridge).isEmpty() &&
+                      pawnAt(bridge, 0) == QPoint(4, 0) &&
+                      pawnAt(bridge, 1) == QPoint(4, 8) &&
+                      bridge.board().value(QStringLiteral("status")).toInt() ==
+                          0;
+             }),
+             "双方确认后重开未重置");
+    QCOMPARE(bv->property("mode").toInt(), 0);
+    QCOMPARE(bv->property("wallDir").toInt(), 0);
+    QCOMPARE(bv->property("transit").toBool(), false);
+    QVERIFY(bridge.canAct()); // 覆盖先手为座位 0：重开后仍由 Alice 先走
+    QTest::qWait(400);
+    shot(win, QStringLiteral("10_restarted.png"));
+
+    // 非法方向键：座位 0 在顶行 (4,0)，按 W 越界 -> 红字提示且棋子不动
+    pressKey(win, bv, Qt::Key_W);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
+    QCOMPARE(bv->property("hint").toString(), QStringLiteral("前方是棋盘边界"));
+    QCOMPARE(bv->property("hintKind").toInt(), 2);
+
+    // 12) 鼠标点非法格：红字提示且棋子不动
+    clickAt(win, bv, geo.cellCenter(0, 0));
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
+    QCOMPARE(bv->property("hint").toString(), QStringLiteral("不能移动到那里"));
+    QCOMPARE(bv->property("hintKind").toInt(), 2);
+
+    // 13) 鼠标直接走子：悬停 (4,1) 高亮，点击移动
+    moveTo(win, bv, geo.cellCenter(4, 1));
+    QCOMPARE(bv->property("hoverCellX").toInt(), 4);
+    QCOMPARE(bv->property("hoverCellY").toInt(), 1);
+    QVERIFY2(bv->property("hoverOk").toBool(), "开局时 (4,1) 应是合法落点");
+    QCOMPARE(bv->property("hint").toString(),
+             QStringLiteral("点击格子，移动到这里"));
+    shot(win, QStringLiteral("11_hover_move.png"));
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      bv->mapToScene(geo.cellCenter(4, 1)).toPoint());
+    QTest::qWait(60);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 1));
+
+    // 14) 走完后轮到对方：再点格子只会提示"还没轮到你"，棋子不动
+    clickAt(win, bv, geo.cellCenter(4, 2));
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 1));
+    QCOMPARE(bv->property("hint").toString(), QStringLiteral("还没轮到你"));
+    QCOMPARE(bv->property("hintKind").toInt(), 2);
+
+    // 15) 离开房间回大厅；另一名用户 carol 开一个房间，验证大厅房间列表
+    bridge.leaveRoom();
+    QVERIFY2(waitFor([&] { return !bridge.inRoom(); }), "离开房间超时");
+    client::GameSession carol;
+    carol.connect("127.0.0.1", port_, "carol");
+    QVERIFY2(waitFor([&] { return carol.is_connected(); }), "carol 连接超时");
+    carol.create_room(std::string("carol 的测试房间"));
+    QVERIFY2(waitFor([&] { return bridge.rooms().size() == 1; }),
+             "大厅未收到 carol 的房间");
+    QTest::qWait(300);
+    shot(win, QStringLiteral("12_lobby_with_room.png"));
+    const QVariantMap roomInfo = bridge.rooms().first().toMap();
+    QCOMPARE(roomInfo.value(QStringLiteral("name")).toString(),
+             QStringLiteral("carol 的测试房间"));
+    QCOMPARE(roomInfo.value(QStringLiteral("p0")).toString(),
+             QStringLiteral("carol"));
+    QVERIFY(roomInfo.value(QStringLiteral("canJoin")).toBool());
+
+    // 16) 点大厅「观战」加入 carol 的房间：只读视图，键盘/鼠标均不能操作棋盘
+    auto *watchBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("lobbyWatchBtn"));
+    QVERIFY2(watchBtn, "找不到大厅的观战按钮");
+    QTest::mouseClick(
+        win, Qt::LeftButton, Qt::NoModifier,
+        watchBtn
+            ->mapToScene(QPointF(watchBtn->width() / 2, watchBtn->height() / 2))
+            .toPoint());
+    QVERIFY2(waitFor([&] { return bridge.inRoom() && bridge.roomRole() == 2; }),
+             "观战加入房间失败");
+    QTest::qWait(350);
+    QVERIFY(!bridge.canAct());
+    QCOMPARE(bv->property("interactive").toBool(), false);
+    shot(win, QStringLiteral("13_observer_view.png"));
+    pressKey(win, bv, Qt::Key_S);
+    QTest::qWait(60);
+    QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
+    // 观战者没有"重开/认输"权限：bridge 侧也直接拒绝
+    QVERIFY(!bridge.restart());
+  }
+};
+
+QTEST_MAIN(UiTest)
+#include "test_ui.moc"

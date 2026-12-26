@@ -1,0 +1,14 @@
+.vscode/
+.workbuddy/
+bin/
+build/
+build-ui/
+dist/
+.coding/
+*.link
+*.exe
+*.gch
+unnecessary/
+.cache/
+.zed/
+.clangd

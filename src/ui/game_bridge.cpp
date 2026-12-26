@@ -1,0 +1,517 @@
+#include "ui/game_bridge.hpp"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QMetaObject>
+#include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QThread>
+
+#include <utility>
+
+#include "common/json.hpp"
+
+namespace {
+
+QString qstr(const std::string &s) { return QString::fromStdString(s); }
+
+// 设置文件位置：默认放 exe 同目录的 qgame_settings.ini（便携）；
+// 如果程序在临时目录里运行（7z 自解压单文件会解到 %TEMP%\7zS...，退出后删除），
+// 或 exe 所在目录不可写，就改放
+// %LOCALAPPDATA%\qgame\qgame_settings.ini，保证设置能保留。
+QString resolveSettingsPath() {
+  const QString appDir =
+      QDir::cleanPath(QCoreApplication::applicationDirPath());
+  const QString tmpDir = QDir::cleanPath(QDir::tempPath());
+  const bool inTemp =
+      !tmpDir.isEmpty() &&
+      appDir.startsWith(tmpDir + QLatin1Char('/'), Qt::CaseInsensitive);
+  if (!inTemp && QFileInfo(appDir).isWritable())
+    return QDir(appDir).filePath(QStringLiteral("qgame_settings.ini"));
+  const QString dataDir = QDir(QStandardPaths::writableLocation(
+                                   QStandardPaths::GenericConfigLocation))
+                              .filePath(QStringLiteral("qgame"));
+  QDir().mkpath(dataDir);
+  return QDir(dataDir).filePath(QStringLiteral("qgame_settings.ini"));
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- 生命周期
+
+GameBridge::GameBridge(QObject *parent) : QObject(parent) {
+  settingsPath_ = resolveSettingsPath();
+  loadSettings();
+  boardCopy_.reset();
+
+  session_.on_connected = [this] { dispatch([this] { handleConnected(); }); };
+  session_.on_disconnected = [this](const std::string &r) {
+    dispatch([this, r] { handleDisconnected(r); });
+  };
+  session_.on_rooms = [this](const std::string &j) {
+    dispatch([this, j] { handleRooms(j); });
+  };
+  session_.on_room = [this](const std::string &j) {
+    dispatch([this, j] { handleRoom(j); });
+  };
+  session_.on_game_start = [this] { dispatch([this] { handleGameStart(); }); };
+  session_.on_restart_wait = [this] {
+    dispatch(
+        [this] { emit toast(QStringLiteral("已请求重开，等待对方确认")); });
+  };
+  session_.on_restart_request = [this](int s) {
+    dispatch([this, s] {
+      const QString who =
+          s == 0 ? seat0Name_ : (s == 1 ? seat1Name_ : QString());
+      emit toast((who.isEmpty() ? QStringLiteral("对方") : who) +
+                 QStringLiteral(" 请求重开，点击「重开」同意"));
+    });
+  };
+  session_.on_action = [this](int s, const std::string &j) {
+    dispatch([this, s, j] { handleAction(s, j); });
+  };
+  session_.on_snapshot = [this](const std::string &j) {
+    dispatch([this, j] { handleSnapshot(j); });
+  };
+  session_.on_error = [this](const std::string &m) {
+    dispatch([this, m] { emit toast(qstr(m)); });
+  };
+
+  refreshBoard();
+  if (!server_.isEmpty())
+    connectToServer();
+}
+
+GameBridge::~GameBridge() {
+  // 先摘掉回调再销毁会话（会话析构会 join IO 线程）
+  session_.on_connected = nullptr;
+  session_.on_disconnected = nullptr;
+  session_.on_rooms = nullptr;
+  session_.on_room = nullptr;
+  session_.on_game_start = nullptr;
+  session_.on_restart_wait = nullptr;
+  session_.on_restart_request = nullptr;
+  session_.on_action = nullptr;
+  session_.on_snapshot = nullptr;
+  session_.on_error = nullptr;
+  session_.disconnect();
+}
+
+void GameBridge::dispatch(std::function<void()> fn) {
+  if (QThread::currentThread() == thread()) {
+    fn();
+  } else {
+    QMetaObject::invokeMethod(this, std::move(fn), Qt::QueuedConnection);
+  }
+}
+
+// ---------------------------------------------------------------- 设置
+
+void GameBridge::loadSettings() {
+  QSettings st(settingsPath_, QSettings::IniFormat);
+  server_ = st.value(QStringLiteral("server")).toString().trimmed();
+  name_ = st.value(QStringLiteral("name")).toString().trimmed();
+  bool dirtyName = false;
+  if (name_.isEmpty()) {
+    // 首次运行给一个默认名字，服务器地址留空由用户在设置里手动填写
+    name_ = QStringLiteral("玩家") +
+            QString::number(QRandomGenerator::global()->bounded(1000, 10000));
+    dirtyName = true;
+  }
+  if (name_.size() > 12) {
+    name_ = name_.left(12);
+    dirtyName = true;
+  }
+  if (dirtyName || !st.contains(QStringLiteral("name")))
+    st.setValue(QStringLiteral("name"), name_);
+  if (!st.contains(QStringLiteral("server")))
+    st.setValue(QStringLiteral("server"), server_);
+  st.sync();
+}
+
+void GameBridge::saveSettings() {
+  QSettings st(settingsPath_, QSettings::IniFormat);
+  st.setValue(QStringLiteral("server"), server_);
+  st.setValue(QStringLiteral("name"), name_);
+  st.sync();
+}
+
+QString GameBridge::applySettings(const QString &serverRaw,
+                                  const QString &nameRaw) {
+  const QString server = serverRaw.trimmed();
+  const QString name = nameRaw.trimmed();
+  static const QRegularExpression re(
+      QStringLiteral("^([A-Za-z0-9.\\-]+):(\\d{1,5})$"));
+  const QRegularExpressionMatch m = re.match(server);
+  if (!m.hasMatch())
+    return QStringLiteral("服务器地址格式应为 IP:端口，例如 192.168.1.20:9000");
+  const int port = m.captured(2).toInt();
+  if (port < 1 || port > 65535)
+    return QStringLiteral("端口需在 1–65535 之间");
+  if (name.isEmpty())
+    return QStringLiteral("名称不能为空");
+  if (name.size() > 12)
+    return QStringLiteral("名称最多 12 个字符");
+
+  const bool srvChanged = server != server_;
+  const bool nmChanged = name != name_;
+  server_ = server;
+  name_ = name;
+  saveSettings();
+  if (nmChanged)
+    emit myNameChanged();
+  if (srvChanged)
+    emit serverChanged();
+
+  if (srvChanged) {
+    // 换了服务器：清掉旧房间/列表状态，立即重连（会话会静默取消旧连接）
+    connected_ = false;
+    emit connectionChanged();
+    clearRoomState();
+    rooms_.clear();
+    emit roomsChanged();
+    emit toast(QStringLiteral("已保存，正在连接 ") + server);
+    connectToServer();
+  } else {
+    if (nmChanged && connected_)
+      session_.rename(name_.toStdString());
+    emit toast(nmChanged ? QStringLiteral("名称已更新")
+                         : QStringLiteral("设置已保存"));
+  }
+  return QString();
+}
+
+void GameBridge::connectToServer() {
+  const int idx = server_.lastIndexOf(QLatin1Char(':'));
+  if (idx <= 0)
+    return;
+  bool ok = false;
+  const uint port = server_.mid(idx + 1).toUInt(&ok);
+  if (!ok || port == 0 || port > 65535)
+    return;
+  connecting_ = true;
+  connected_ = false;
+  emit connectionChanged();
+  session_.connect(server_.left(idx).toStdString(),
+                   static_cast<unsigned short>(port), name_.toStdString());
+}
+
+void GameBridge::reconnect() {
+  if (server_.isEmpty()) {
+    emit toast(QStringLiteral("请先在设置中填写服务器地址"));
+    return;
+  }
+  clearRoomState();
+  rooms_.clear();
+  emit roomsChanged();
+  emit toast(QStringLiteral("正在重新连接 ") + server_);
+  connectToServer();
+}
+
+// ----------------------------------------------------------------
+// 会话回调（已切到 UI 线程）
+
+void GameBridge::handleConnected() {
+  connected_ = true;
+  connecting_ = false;
+  emit connectionChanged();
+  emit toast(QStringLiteral("已连接 ") + server_);
+  session_.request_rooms();
+}
+
+void GameBridge::handleDisconnected(const std::string &reason) {
+  connected_ = false;
+  connecting_ = false;
+  emit connectionChanged();
+  clearRoomState();
+  rooms_.clear();
+  emit roomsChanged();
+  const QString r = qstr(reason);
+  emit toast(QStringLiteral("连接失败或已断开：") +
+             (r.isEmpty() ? QStringLiteral("未知原因") : r));
+}
+
+void GameBridge::handleRooms(const std::string &text) {
+  json::Value v;
+  if (!json::Value::parse(text, v) || !v.is_object())
+    return;
+  QVariantList list;
+  for (const json::Value &item : v.at("rooms").items()) {
+    QVariantMap m;
+    m[QStringLiteral("id")] = static_cast<int>(item.at("id").as_int(0));
+    m[QStringLiteral("name")] = qstr(item.at("name").as_string());
+    m[QStringLiteral("playing")] = item.at("playing").as_bool(false);
+    m[QStringLiteral("observers")] =
+        static_cast<int>(item.at("observers").as_int(0));
+    QString p0, p1;
+    for (const json::Value &p : item.at("players").items()) {
+      const int seat = static_cast<int>(p.at("seat").as_int(-1));
+      const QString nm = qstr(p.at("name").as_string());
+      if (seat == 0)
+        p0 = nm;
+      else if (seat == 1)
+        p1 = nm;
+    }
+    m[QStringLiteral("p0")] = p0;
+    m[QStringLiteral("p1")] = p1;
+    const bool playing = m[QStringLiteral("playing")].toBool();
+    m[QStringLiteral("canJoin")] = !playing && (p0.isEmpty() || p1.isEmpty());
+    list.append(m);
+  }
+  rooms_ = list;
+  emit roomsChanged();
+}
+
+void GameBridge::handleRoom(const std::string &text) {
+  if (text.empty()) {
+    // 离开房间 / 房间被解散
+    inRoom_ = false;
+    roomName_.clear();
+    roomRole_ = 0;
+    mySeat_ = -1;
+    started_ = false;
+    roomPlaying_ = false;
+    seat0Name_.clear();
+    seat1Name_.clear();
+    observers_.clear();
+    lastMoveText_.clear();
+    emit lastMoveChanged();
+    emit roomChanged();
+    refreshBoard();
+    return;
+  }
+  json::Value v;
+  if (!json::Value::parse(text, v) || !v.is_object())
+    return;
+  roomName_ = qstr(v.at("name").as_string());
+  const bool player = v.at("role").as_string() == "player";
+  roomRole_ = player ? 1 : 2;
+  mySeat_ = player ? static_cast<int>(v.at("seat").as_int(-1)) : -1;
+  inRoom_ = session_.room_id() != 0;
+  // 观战者的 GameSession 没有 game_start
+  // 阶段（直接收快照），是否开局以服务器房间状态为准
+  roomPlaying_ = v.at("playing").as_bool(false);
+  started_ = player ? session_.game_started() : roomPlaying_;
+  seat0Name_.clear();
+  seat1Name_.clear();
+  for (const json::Value &p : v.at("players").items()) {
+    const int seat = static_cast<int>(p.at("seat").as_int(-1));
+    const QString nm = qstr(p.at("name").as_string());
+    if (seat == 0)
+      seat0Name_ = nm;
+    else if (seat == 1)
+      seat1Name_ = nm;
+  }
+  QVariantList obs;
+  for (const json::Value &o : v.at("observers").items()) {
+    obs.append(qstr(o.at("name").as_string()));
+  }
+  observers_ = obs;
+  emit roomChanged();
+  refreshBoard();
+}
+
+void GameBridge::handleGameStart() {
+  started_ = session_.game_started();
+  roomPlaying_ = true;
+  lastMoveText_.clear();
+  emit lastMoveChanged();
+  emit roomChanged();
+  refreshBoard();
+  emit gameReset();
+}
+
+void GameBridge::handleSnapshot(const std::string & /*snapshotJson*/) {
+  // 观战者载入了服务器转发来的快照（GameSession 已写入本地内核）。
+  // 快照本身不携带"是否已开局"，观战者按房间状态里的 playing
+  // 判断（房间消息先于快照到达）。
+  started_ = roomPlaying_;
+  lastMoveText_.clear();
+  emit lastMoveChanged();
+  emit roomChanged();
+  refreshBoard();
+  emit gameReset();
+}
+
+void GameBridge::handleAction(int seat, const std::string &actionJson) {
+  json::Value a;
+  if (json::Value::parse(actionJson, a) && a.is_object()) {
+    const std::string t = a.at("t").as_string();
+    const int x = static_cast<int>(a.at("x").as_int(0));
+    const int y = static_cast<int>(a.at("y").as_int(0));
+    const int d = static_cast<int>(a.at("d").as_int(0));
+    const QString who = seatName(seat);
+    if (t == "m") {
+      lastMoveText_ =
+          QStringLiteral("%1 移动至 (%2, %3)").arg(who).arg(x + 1).arg(y + 1);
+      emit lastMoveChanged();
+    } else if (t == "w") {
+      lastMoveText_ =
+          QStringLiteral("%1 在 (%2, %3) 放置%4")
+              .arg(who)
+              .arg(x + 1)
+              .arg(y + 1)
+              .arg(d == 0 ? QStringLiteral("横墙") : QStringLiteral("竖墙"));
+      emit lastMoveChanged();
+    } else if (t == "r") {
+      lastMoveText_ = QStringLiteral("%1 认输").arg(who);
+      emit lastMoveChanged();
+    }
+  }
+  started_ = session_.game_started();
+  refreshBoard();
+}
+
+QString GameBridge::seatName(int seat) const {
+  const QString &n = seat == 0 ? seat0Name_ : seat1Name_;
+  return n.isEmpty() ? QStringLiteral("座位 %1").arg(seat) : n;
+}
+
+void GameBridge::clearRoomState() {
+  inRoom_ = false;
+  roomName_.clear();
+  roomRole_ = 0;
+  mySeat_ = -1;
+  started_ = false;
+  roomPlaying_ = false;
+  seat0Name_.clear();
+  seat1Name_.clear();
+  observers_.clear();
+  lastMoveText_.clear();
+  emit lastMoveChanged();
+  emit roomChanged();
+  refreshBoard();
+}
+
+// ---------------------------------------------------------------- 棋盘视图
+
+void GameBridge::refreshBoard() {
+  QVariantMap m;
+  const std::string text = session_.snapshot_json();
+  json::Value snap;
+  bool loaded = json::Value::parse(text, snap) && snap.is_object();
+  if (loaded)
+    loaded = boardCopy_.load_snapshot(snap, nullptr);
+  if (!loaded) {
+    boardCopy_.reset();
+    snap = boardCopy_.snapshot();
+    loaded = true;
+  }
+
+  m[QStringLiteral("turn")] = static_cast<int>(snap.at("turn").as_int(0));
+  m[QStringLiteral("status")] = static_cast<int>(snap.at("status").as_int(0));
+  m[QStringLiteral("winner")] = static_cast<int>(snap.at("winner").as_int(-1));
+
+  QVariantList pawns;
+  for (int s = 0; s < 2; ++s) {
+    const json::Value &p = snap.at("pawns").at(static_cast<std::size_t>(s));
+    QVariantList one;
+    one << static_cast<int>(p.at(std::size_t(0)).as_int(0))
+        << static_cast<int>(p.at(std::size_t(1)).as_int(0));
+    pawns.append(QVariant::fromValue(one));
+  }
+  m[QStringLiteral("pawns")] = pawns;
+
+  QVariantList wl;
+  wl << static_cast<int>(snap.at("walls_left").at(std::size_t(0)).as_int(10))
+     << static_cast<int>(snap.at("walls_left").at(std::size_t(1)).as_int(10));
+  m[QStringLiteral("wallsLeft")] = wl;
+
+  QVariantList walls;
+  for (const json::Value &w : snap.at("walls").items()) {
+    QVariantList one;
+    one << static_cast<int>(w.at(std::size_t(0)).as_int(0))
+        << static_cast<int>(w.at(std::size_t(1)).as_int(0))
+        << static_cast<int>(w.at(std::size_t(2)).as_int(0))
+        << static_cast<int>(w.size() >= 4 ? w.at(std::size_t(3)).as_int(0) : 0);
+    walls.append(QVariant::fromValue(one));
+  }
+  m[QStringLiteral("walls")] = walls;
+
+  const client::Role role = session_.role();
+  const int seat = session_.seat();
+  const bool isStarted = session_.game_started();
+  const int turn = static_cast<int>(snap.at("turn").as_int(0));
+  const int status = static_cast<int>(snap.at("status").as_int(0));
+  const bool act = role == client::Role::Player && isStarted && status == 0 &&
+                   turn == seat && session_.room_id() != 0;
+
+  QVariantList legal;
+  if (act) {
+    for (const quoridor::Pos &p : boardCopy_.legal_moves(seat)) {
+      QVariantList one;
+      one << p.x << p.y;
+      legal.append(QVariant::fromValue(one));
+    }
+  }
+  m[QStringLiteral("legal")] = legal;
+
+  board_ = m;
+  canAct_ = act;
+  emit boardChanged();
+}
+
+// ---------------------------------------------------------------- 房间 /
+// 对局操作
+
+void GameBridge::refreshRooms() { session_.request_rooms(); }
+
+void GameBridge::createRoom() {
+  session_.create_room((name_ + QStringLiteral("的房间")).toStdString());
+}
+
+void GameBridge::joinRoom(int roomId, bool asObserver) {
+  session_.join_room(roomId, asObserver);
+}
+
+void GameBridge::leaveRoom() { session_.leave_room(); }
+
+bool GameBridge::movePawn(int x, int y) {
+  const bool ok = session_.move(x, y);
+  if (!ok)
+    refreshBoard(); // 状态可能已过期：重新同步界面
+  return ok;
+}
+
+bool GameBridge::placeWall(int x, int y, int dir) {
+  const bool ok = session_.place_wall(x, y, dir);
+  if (!ok)
+    refreshBoard();
+  return ok;
+}
+
+bool GameBridge::resign() {
+  const bool ok = session_.resign();
+  if (!ok)
+    refreshBoard();
+  return ok;
+}
+
+bool GameBridge::restart() { return session_.restart(); }
+
+QVariantMap GameBridge::checkWall(int x, int y, int dir) {
+  QVariantMap m;
+  auto fail = [&](const QString &why) {
+    m[QStringLiteral("ok")] = false;
+    m[QStringLiteral("why")] = why;
+    return m;
+  };
+  if (session_.role() != client::Role::Player)
+    return fail(QStringLiteral("观战者不能放置板子"));
+  if (!session_.game_started())
+    return fail(QStringLiteral("对局尚未开始"));
+  if (boardCopy_.status() != quoridor::Status::Playing)
+    return fail(QStringLiteral("对局已结束"));
+  if (boardCopy_.turn() != session_.seat())
+    return fail(QStringLiteral("还没轮到你"));
+  std::string why;
+  const bool ok = boardCopy_.can_place_wall(session_.seat(), x, y, dir, &why);
+  m[QStringLiteral("ok")] = ok;
+  m[QStringLiteral("why")] = ok ? QString() : qstr(why);
+  return m;
+}
+
+void GameBridge::notifyToast(const QString &text) { emit toast(text); }

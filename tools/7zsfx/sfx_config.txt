@@ -1,0 +1,4 @@
+;!@Install@!UTF-8!
+Title="墙棋 Quoridor"
+RunProgram="qgame_ui.exe"
+;!@InstallEnd@!
