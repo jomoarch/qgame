@@ -1,8 +1,11 @@
 // 第三方引擎（third_party/quoridor）与本项目内核的规则对拍 + AI 选着测试。
 #include "ui/ai_adapter.hpp"
 
+#include <QCoreApplication>
+
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -80,7 +83,8 @@ static bool compare_rules(const Game &g, int seat) {
   return true;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  QCoreApplication app(argc, argv);
   // 1. 开局：3 个走子 + 128 个墙 = 131
   {
     Game g;
@@ -143,6 +147,63 @@ int main() {
     r = engine.choose(g, 1);
     CHECK(r.ok);
     CHECK(g.is_legal(1, r.action));
+  }
+
+  // 4. 内核历史与 gorisanson/quoridor-ai 的 Node CLI 对拍
+  {
+    Game g;
+    CHECK(g.ply() == 0);
+    CHECK(g.history().empty());
+    CHECK(g.apply(0, Action::move(4, 1)));
+    CHECK(g.apply(1, Action::wall(3, 3, 0)));
+    CHECK(g.ply() == 2);
+    CHECK(g.history().size() == 2);
+    CHECK(g.history()[0].type == OpType::Move);
+    CHECK(g.history()[1].type == OpType::Wall);
+  }
+  if (ai::MctsAi::available()) {
+    CHECK(std::strcmp(ai::level_info(0).name, "入门") == 0);
+    CHECK(ai::level_info(3).rollouts == 60000);
+    ai::MctsAi mcts(0); // 入门：2500 rollouts，测试足够快
+    int progressCalls = 0;
+    double lastProgress = 0.0;
+    mcts.set_progress_callback([&](double p) {
+      ++progressCalls;
+      lastProgress = p;
+    });
+
+    // 座位 0 先手（历史为空）
+    {
+      Game g;
+      const auto r = mcts.choose(g, 0);
+      CHECK(r.ok);
+      CHECK(g.is_legal(0, r.action));
+      CHECK(progressCalls > 0);
+      CHECK(lastProgress == 1.0);
+    }
+    // 座位 1 先手 + 已放墙的中局重放
+    {
+      Game g;
+      CHECK(g.set_turn(1));
+      CHECK(g.apply(1, Action::move(4, 7)));
+      CHECK(g.apply(0, Action::move(4, 1)));
+      CHECK(g.apply(1, Action::wall(3, 3, 0)));
+      CHECK(g.turn() == 0);
+      mcts.clear_stop();
+      const auto r = mcts.choose(g, 0);
+      CHECK(r.ok);
+      CHECK(g.is_legal(0, r.action));
+    }
+    // 取消搜索：立即返回失败，不落子
+    {
+      Game g;
+      mcts.stop();
+      const auto r = mcts.choose(g, 0);
+      CHECK(!r.ok);
+      mcts.clear_stop();
+    }
+  } else {
+    std::printf("test_ai_adapter: Node/MCTS runtime unavailable, skipped\n");
   }
 
   std::printf("test_ai_adapter: %d checks, %d failed\n", g_checks, g_fail);

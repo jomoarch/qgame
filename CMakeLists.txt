@@ -44,7 +44,7 @@ enable_testing()
 
 add_executable(test_ai_adapter tests/test_ai_adapter.cpp src/ui/ai_adapter.cpp)
 target_include_directories(test_ai_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(test_ai_adapter PRIVATE qgame_core qr_engine)
+target_link_libraries(test_ai_adapter PRIVATE qgame_core qr_engine Qt6::Core)
 add_test(NAME test_ai_adapter COMMAND test_ai_adapter)
 
 add_executable(test_kernel tests/test_kernel.cpp)

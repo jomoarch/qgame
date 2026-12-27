@@ -112,6 +112,10 @@ public:
   // 当前局面是否已分胜负（某方棋子到达目标行）。
   bool reached_goal(int seat) const;
 
+  // 从开局至今的合法着法序列（供外部引擎重放；load_snapshot 会清空）。
+  const std::vector<Action> &history() const { return history_; }
+  int ply() const { return static_cast<int>(history_.size()); }
+
 private:
   std::array<Pos, 2> pawns_;
   std::array<int, 2> walls_left_;

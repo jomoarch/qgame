@@ -36,10 +36,7 @@ class QSettings;
 
 #include "client/game_session.hpp"
 #include "game/quoridor.hpp"
-
-namespace ai {
-class EngineAi;
-}
+#include "ui/ai_adapter.hpp"
 
 class GameBridge : public QObject {
   Q_OBJECT
@@ -63,6 +60,11 @@ class GameBridge : public QObject {
   Q_PROPERTY(
       int activeSeat READ activeSeat NOTIFY boardChanged) // 当前可操作座位
   Q_PROPERTY(bool aiThinking READ aiThinking NOTIFY aiThinkingChanged)
+  Q_PROPERTY(int aiLevel READ aiLevel NOTIFY
+                 aiLevelChanged) // 0 入门 / 1 普通 / 2 强 / 3 大师
+  Q_PROPERTY(QString aiLevelName READ aiLevelName NOTIFY aiLevelChanged)
+  Q_PROPERTY(double aiProgress READ aiProgress NOTIFY aiProgressChanged)
+  Q_PROPERTY(bool aiMctsAvailable READ aiMctsAvailable CONSTANT)
   Q_PROPERTY(bool started READ started NOTIFY roomChanged)
   Q_PROPERTY(QString seat0Name READ seat0Name NOTIFY roomChanged)
   Q_PROPERTY(QString seat1Name READ seat1Name NOTIFY roomChanged)
@@ -94,6 +96,10 @@ public:
   bool inGame() const { return inRoom_ || offlineKind_ != 0; }
   int activeSeat() const;
   bool aiThinking() const { return aiBusy_; }
+  int aiLevel() const { return aiLevel_; }
+  QString aiLevelName() const;
+  double aiProgress() const { return aiProgress_; }
+  bool aiMctsAvailable() const { return ai::MctsAi::available(); }
   bool started() const { return started_; }
   QString seat0Name() const { return seat0Name_; }
   QString seat1Name() const { return seat1Name_; }
@@ -117,6 +123,7 @@ public:
   // 离线模式：kind 1 = 本地双人，kind 2 = 人机（均随机先手）
   Q_INVOKABLE void startOffline(int kind);
   Q_INVOKABLE void exitOffline();
+  Q_INVOKABLE void setAiLevel(int level);
 
   // 本地操作（仅当自己是玩家、对局已开始、轮到自己且合法时才生效）
   Q_INVOKABLE bool movePawn(int x, int y);
@@ -136,6 +143,8 @@ signals:
   void serverHistoryChanged();
   void offlineKindChanged();
   void aiThinkingChanged();
+  void aiLevelChanged();
+  void aiProgressChanged();
   void connectionChanged();
   void roomsChanged();
   void roomChanged();
@@ -174,13 +183,18 @@ private:
   client::GameSession session_;
   quoridor::Game boardCopy_; // 同步会话快照的本地副本：算合法落点 / 墙预判
 
-  std::unique_ptr<ai::EngineAi> aiEngine_;
+  std::unique_ptr<ai::EngineAi> cEngine_;
+  std::unique_ptr<ai::MctsAi> mctsEngine_;
+  ai::AiProvider *aiProvider_ = nullptr;
   std::thread aiThread_;
   quoridor::Game aiBoardSnapshot_;
   std::uint64_t aiGeneration_ = 0;
   int aiSeat_ = -1;
   int humanSeat_ = -1;
   bool aiBusy_ = false;
+  int aiLevel_ = 2; // 默认「强」（20k rollouts）
+  double aiProgress_ = 0.0;
+  bool aiFallbackWarned_ = false;
 
   struct ServerEntry {
     QString address;

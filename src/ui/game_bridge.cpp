@@ -93,7 +93,8 @@ GameBridge::GameBridge(QObject *parent) : QObject(parent) {
 
 GameBridge::~GameBridge() {
   stopAi();
-  aiEngine_.reset();
+  cEngine_.reset();
+  mctsEngine_.reset();
   // 先摘掉回调再销毁会话（会话析构会 join IO 线程）
   session_.on_connected = nullptr;
   session_.on_disconnected = nullptr;
@@ -122,6 +123,9 @@ void GameBridge::loadSettings() {
   QSettings st(settingsPath_, QSettings::IniFormat);
   server_ = st.value(QStringLiteral("server")).toString().trimmed();
   name_ = st.value(QStringLiteral("name")).toString().trimmed();
+  aiLevel_ = st.value(QStringLiteral("aiLevel"), 2).toInt();
+  if (aiLevel_ < 0 || aiLevel_ >= ai::kLevelCount)
+    aiLevel_ = 2;
   loadServerHistory(st);
   // 最新使用过的地址即默认服务器；老配置文件没有历史时，把当前地址作为唯一一条
   if (!serverEntries_.empty())
@@ -222,6 +226,7 @@ void GameBridge::saveSettings() {
   QSettings st(settingsPath_, QSettings::IniFormat);
   st.setValue(QStringLiteral("server"), server_);
   st.setValue(QStringLiteral("name"), name_);
+  st.setValue(QStringLiteral("aiLevel"), aiLevel_);
   saveServerHistory(st);
   st.sync();
 }
@@ -500,6 +505,19 @@ int GameBridge::activeSeat() const {
   return offlineKind_ == 1 ? boardCopy_.turn() : mySeat_;
 }
 
+QString GameBridge::aiLevelName() const {
+  return QString::fromUtf8(ai::level_info(aiLevel_).name);
+}
+
+void GameBridge::setAiLevel(int level) {
+  if (level < 0 || level >= ai::kLevelCount || level == aiLevel_)
+    return;
+  aiLevel_ = level;
+  saveSettings();
+  emit aiLevelChanged();
+  emit toast(QStringLiteral("人机难度已设为 ") + aiLevelName());
+}
+
 // ---------------------------------------------------------------- 离线模式
 
 void GameBridge::startOffline(int kind) {
@@ -572,11 +590,11 @@ void GameBridge::exitOffline() {
 void GameBridge::stopAi() {
   if (aiThread_.joinable()) {
     ++aiGeneration_; // 使旧搜索的回投递失效
-    if (aiEngine_)
-      aiEngine_->stop();
+    if (aiProvider_)
+      aiProvider_->stop();
     aiThread_.join();
-    if (aiEngine_)
-      aiEngine_->clear_stop();
+    if (aiProvider_)
+      aiProvider_->clear_stop();
   }
   aiBusy_ = false;
 }
@@ -587,24 +605,47 @@ void GameBridge::scheduleAi() {
       boardCopy_.turn() != aiSeat_)
     return;
   stopAi();
-  if (!aiEngine_) {
-    aiEngine_ = std::make_unique<ai::EngineAi>(
-        static_cast<unsigned long>(QRandomGenerator::global()->generate()));
+  if (aiLevel_ == 0 || !ai::MctsAi::available()) {
+    if (aiLevel_ > 0 && !aiFallbackWarned_) {
+      aiFallbackWarned_ = true;
+      emit toast(QStringLiteral("未找到 Node/MCTS 运行时，已回退内置引擎"));
+    }
+    if (!cEngine_) {
+      cEngine_ = std::make_unique<ai::EngineAi>(
+          static_cast<unsigned long>(QRandomGenerator::global()->generate()));
+    }
+    aiProvider_ = cEngine_.get();
+    mctsEngine_.reset();
+  } else {
+    mctsEngine_ = std::make_unique<ai::MctsAi>(aiLevel_);
+    aiProvider_ = mctsEngine_.get();
   }
   aiBoardSnapshot_ = boardCopy_;
   const std::uint64_t gen = ++aiGeneration_;
   const int seat = aiSeat_;
   aiBusy_ = true;
+  aiProgress_ = 0.0;
   emit aiThinkingChanged();
+  emit aiProgressChanged();
+  aiProvider_->set_progress_callback([this, gen](double p) {
+    dispatch([this, gen, p]() {
+      if (gen == aiGeneration_) {
+        aiProgress_ = p;
+        emit aiProgressChanged();
+      }
+    });
+  });
   refreshBoard();
 
   aiThread_ = std::thread([this, gen, seat, snap = aiBoardSnapshot_]() {
-    const ai::EngineResult res = aiEngine_->choose(snap, seat);
+    const ai::EngineResult res = aiProvider_->choose(snap, seat);
     dispatch([this, gen, res, seat]() {
       if (gen != aiGeneration_)
         return;
       aiBusy_ = false;
+      aiProgress_ = 1.0;
       emit aiThinkingChanged();
+      emit aiProgressChanged();
       if (!res.ok || offlineKind_ != 2 ||
           boardCopy_.status() != quoridor::Status::Playing ||
           boardCopy_.turn() != seat || !boardCopy_.is_legal(seat, res.action)) {

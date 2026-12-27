@@ -856,7 +856,7 @@ private slots:
     }
     const QPoint aiBefore = pawnAt(bridge, ai);
     const int wallsBefore = wallsOf(bridge).size();
-    QVERIFY2(waitFor([&] { return !bridge.aiThinking(); }, 5000),
+    QVERIFY2(waitFor([&] { return !bridge.aiThinking(); }, 15000),
              "电脑思考超时");
     QVERIFY2(
         waitFor(
@@ -984,6 +984,89 @@ private slots:
     QTest::qWait(450); // 避开连续双击判定
     clickItem(arrow);
     QVERIFY(!popup->isVisible());
+  }
+
+  void offlineVsAiMctsLevels() {
+    // 人机难度档：默认「强」，侧栏切换并写入设置；MCTS 思考进度与着法落地。
+    QFile::remove(iniPath_);
+    GameBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("game"), &bridge);
+    engine.load(QUrl(QStringLiteral("qrc:/ui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml 加载失败");
+    auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(win);
+    QVERIFY(QTest::qWaitForWindowExposed(win));
+    win->requestActivate();
+    QTest::qWait(150);
+
+    auto clickItem = [&](QQuickItem *item) {
+      QTest::mouseClick(
+          win, Qt::LeftButton, Qt::NoModifier,
+          item->mapToScene(QPointF(item->width() / 2, item->height() / 2))
+              .toPoint());
+      QTest::qWait(80);
+    };
+    auto *offBtn =
+        win->findChild<QQuickItem *>(QStringLiteral("offlineButton"));
+    QVERIFY(offBtn);
+    clickItem(offBtn);
+    auto *aiBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("offlineAiBtn"));
+    QVERIFY2(aiBtn && aiBtn->property("usable").toBool(), "人机入口应可用");
+    clickItem(aiBtn);
+    QCOMPARE(bridge.offlineKind(), 2);
+
+    QCOMPARE(bridge.aiLevel(), 2);
+    QCOMPARE(bridge.aiLevelName(), QStringLiteral("强"));
+    QVERIFY2(bridge.aiMctsAvailable(), "应能找到 Node/MCTS 运行时");
+
+    auto *lv3 =
+        findByObjectName(win->contentItem(), QStringLiteral("aiLevelBtn3"));
+    auto *lv1 =
+        findByObjectName(win->contentItem(), QStringLiteral("aiLevelBtn1"));
+    QVERIFY2(lv3 && lv1 && lv3->isVisible(), "找不到难度按钮");
+    clickItem(lv3);
+    QCOMPARE(bridge.aiLevel(), 3);
+    QCOMPARE(bridge.aiLevelName(), QStringLiteral("大师"));
+    {
+      GameBridge reloaded;
+      QCOMPARE(reloaded.aiLevel(), 3);
+    }
+    clickItem(lv1); // 普通（7500 rollouts），测试更快
+    QCOMPARE(bridge.aiLevel(), 1);
+    auto *bv = win->findChild<QQuickItem *>(QStringLiteral("boardView"));
+    QVERIFY(bv);
+    shot(win, QStringLiteral("22_ai_levels.png"));
+
+    const int human = bridge.mySeat();
+    for (int i = 0;
+         i < 20 &&
+         bridge.board().value(QStringLiteral("turn")).toInt() != human;
+         ++i) {
+      QVERIFY(bridge.restart());
+      QTest::qWait(25);
+    }
+    QCOMPARE(bridge.board().value(QStringLiteral("turn")).toInt(), human);
+    QVERIFY(!bridge.aiThinking());
+
+    pressKey(win, bv, Qt::Key_D);
+    QVERIFY2(bridge.aiThinking(), "人走子后电脑应开始 MCTS 思考");
+    QVERIFY2(waitFor(
+                 [&] {
+                   return bridge.aiProgress() > 0.0 &&
+                          bridge.aiProgress() < 1.0;
+                 },
+                 3000),
+             "未收到 MCTS 思考进度");
+    QVERIFY2(
+        bv->property("hint").toString().contains(QStringLiteral("电脑思考中")),
+        "思考进度提示缺失");
+    QVERIFY2(waitFor([&] { return !bridge.aiThinking(); }, 15000),
+             "MCTS 思考超时");
+    QCOMPARE(bridge.aiProgress(), 1.0);
+    QCOMPARE(bridge.board().value(QStringLiteral("turn")).toInt(), human);
+    QVERIFY(bridge.canAct());
   }
 };
 

@@ -350,7 +350,7 @@ Item {
         if (!isPlayer)
             return "观战模式 · 只读，不能操作棋盘";
         if (game.aiThinking)
-            return "电脑思考中…";
+            return "电脑思考中… " + Math.round(game.aiProgress * 100) + "%";
         if (!canAct)
             return "等待对手走棋…";
         if (mode === 0) {

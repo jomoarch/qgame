@@ -15,7 +15,7 @@ Item {
     readonly property bool isVsAi: game.offlineKind === 2
 
     readonly property string rulesText: {
-        var lead = isVsAi ? "人机对战：你与电脑轮流操作，每局先手随机决定，电脑使用内置搜索引擎。\n" : isLocal2P ? "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" : "";
+        var lead = isVsAi ? ("人机对战：你与电脑轮流操作，每局先手随机决定；当前难度「" + game.aiLevelName + "」，可在侧栏切换（入门/普通使用内置引擎，强/大师使用 MCTS 引擎）。\n") : isLocal2P ? "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" : "";
         var seats = isLocal2P ? "蓝墙 = 蓝方，橙墙 = 橙方" : "蓝墙 = 座位 1，橙墙 = 座位 2";
         if (compactSide)
             return "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；" + seats + "；" + (isOffline ? "重开随机先手。" : "认输单方生效，重开需双方确认。");
@@ -397,6 +397,69 @@ Item {
                     color: "#b8c4d6"
                     font.pixelSize: 12
                     elide: Text.ElideRight
+                }
+            }
+
+            // 人机难度选择（仅离线人机模式显示；切换立即保存到设置）
+            Rectangle {
+                objectName: "aiLevelRow"
+                visible: gv.isVsAi
+                width: gv.sideW
+                height: gv.isVsAi ? (aiLevelCol.implicitHeight + 16) : 0
+                radius: 12
+                color: Qt.rgba(1, 1, 1, 0.035)
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.085)
+                Column {
+                    id: aiLevelCol
+                    x: 12
+                    y: 8
+                    width: parent.width - 24
+                    spacing: 6
+                    Text {
+                        text: "人机难度 · " + game.aiLevelName
+                        color: "#8b98ae"
+                        font.pixelSize: 12
+                    }
+                    Row {
+                        spacing: 5
+                        Repeater {
+                            model: ["入门", "普通", "强", "大师"]
+                            Rectangle {
+                                objectName: "aiLevelBtn" + index
+                                width: (gv.sideW - 24 - 15) / 4
+                                height: 26
+                                radius: 7
+                                color: game.aiLevel === index ? "#2f4a72" : "#16202f"
+                                border.width: 1
+                                border.color: game.aiLevel === index ? "#60a5fa" : "#2a3a52"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData
+                                    color: game.aiLevel === index ? "#bfdbfe" : "#8b98ae"
+                                    font.pixelSize: 12
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: game.setAiLevel(index)
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        visible: game.aiThinking
+                        width: parent.width
+                        height: visible ? 4 : 0
+                        radius: 2
+                        color: "#1e2a3d"
+                        Rectangle {
+                            width: parent.width * game.aiProgress
+                            height: parent.height
+                            radius: 2
+                            color: "#60a5fa"
+                        }
+                    }
                 }
             }
 
