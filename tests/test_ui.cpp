@@ -537,6 +537,35 @@ private slots:
     QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
     // 观战者没有"重开/认输"权限：bridge 侧也直接拒绝
     QVERIFY(!bridge.restart());
+
+    // 17) 窗口可在范围内自由缩放：最小尺寸下棋盘与侧栏仍完整，放大后正常拉伸
+    QCOMPARE(win->minimumWidth(), 860);
+    QCOMPARE(win->minimumHeight(), 680);
+    QCOMPARE(win->maximumWidth(), 3840);
+    QCOMPARE(win->maximumHeight(), 2160);
+    win->resize(860, 680);
+    QTest::qWait(220);
+    QCOMPARE(win->width(), 860);
+    QCOMPARE(win->height(), 680);
+    auto *sideCol = win->findChild<QQuickItem *>(QStringLiteral("gameSide"));
+    auto *bodyItem = win->findChild<QQuickItem *>(QStringLiteral("gameBody"));
+    QVERIFY2(sideCol && bodyItem, "找不到对局主体/侧栏对象");
+    QVERIFY2(
+        sideCol->height() <= bodyItem->height() + 1,
+        qPrintable(QStringLiteral("最小窗口下侧栏超出主体：侧栏 %1 > 主体 %2")
+                       .arg(sideCol->height())
+                       .arg(bodyItem->height())));
+    QVERIFY2(bv->width() > 240 && bv->height() > 240, "最小窗口下棋盘过小");
+    shot(win, QStringLiteral("15_resize_min.png"));
+    win->resize(1500, 960);
+    QTest::qWait(220);
+    QCOMPARE(win->width(), 1500);
+    QCOMPARE(win->height(), 960);
+    QVERIFY2(bv->width() <= 650 && bv->height() <= 650,
+             "放大窗口后棋盘应按上限放大并保持可读");
+    shot(win, QStringLiteral("16_resize_large.png"));
+    win->resize(1240, 820);
+    QTest::qWait(150);
   }
 };
 

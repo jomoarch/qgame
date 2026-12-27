@@ -68,8 +68,8 @@ if(QGAME_BUILD_UI)
         ui/SettingsDialog.qml
     )
     target_link_libraries(qgame_ui PRIVATE qgame_core Qt6::Quick)
-    # 保留控制台窗口：QML 警告 / 连接错误可直接在终端看到（发布时可改成 TRUE）。
-    set_target_properties(qgame_ui PROPERTIES WIN32_EXECUTABLE FALSE MACOSX_BUNDLE FALSE)
+    # Windows GUI 子系统：双击不弹出黑色控制台窗口（无控制台可跟随界面）。
+    set_target_properties(qgame_ui PROPERTIES WIN32_EXECUTABLE TRUE MACOSX_BUNDLE FALSE)
 
     # 界面集成测试（Qt Test）：真实服务器 + 桥接层 + Main.qml，键盘/鼠标驱动棋盘并截图。
     find_package(Qt6 QUIET COMPONENTS Test)

@@ -14,6 +14,8 @@ Item {
     readonly property real colGap: 24
     readonly property real headH: 44
     readonly property real cardSize: Math.max(220, Math.min(width - sideW - colGap, height - headH - 16, 660))
+    // 窗口高度较小时收紧侧栏间距，保证整列内容仍能完整显示
+    readonly property bool compactSide: height < 620
 
     function seatName(seat) {
         var n = seat === 0 ? game.seat0Name : game.seat1Name;
@@ -271,6 +273,7 @@ Item {
     // ---------------- 主体：棋盘 + 侧栏 ----------------
     Item {
         id: body
+        objectName: "gameBody"
         anchors.top: head.bottom
         anchors.topMargin: 14
         anchors.left: parent.left
@@ -314,10 +317,11 @@ Item {
         // 侧栏
         Column {
             id: side
+            objectName: "gameSide"
             x: boardCard.x + boardCard.width + gv.colGap
             y: 0
             width: gv.sideW
-            spacing: 12
+            spacing: gv.compactSide ? 7 : 12
 
             PlayerCard {
                 seat: 0
@@ -435,10 +439,10 @@ Item {
                 }
             }
 
-            // 规则与操作说明
+            // 规则与操作说明（窗口较矮时用精简版，保证侧栏完整可见）
             Text {
                 width: gv.sideW
-                text: "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，相邻对方可借其中转跳子，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 座位 1，橙墙 = 座位 2；预览绿色可行、红色不可行。\n" + "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。"
+                text: gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 座位 1，橙墙 = 座位 2；认输单方生效，重开需双方确认。" : "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，相邻对方可借其中转跳子，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 座位 1，橙墙 = 座位 2；预览绿色可行、红色不可行。\n" + "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。"
                 color: "#75839a"
                 font.pixelSize: 12
                 lineHeight: 1.5

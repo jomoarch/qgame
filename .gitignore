@@ -12,3 +12,4 @@ unnecessary/
 .cache/
 .zed/
 .clangd
+*.miora

@@ -6,8 +6,11 @@ Window {
     id: win
     width: 1240
     height: 820
-    minimumWidth: 1040
-    minimumHeight: 740
+    // 可自由拖拽 / 最大化，尺寸限制在 [最小, 最大] 范围内；内部布局随窗口自适应。
+    minimumWidth: 860
+    minimumHeight: 680
+    maximumWidth: 3840
+    maximumHeight: 2160
     visible: true
     title: "墙棋 Quoridor · 局域网对战"
     color: "#0a0f17"
