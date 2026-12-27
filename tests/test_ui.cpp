@@ -206,11 +206,44 @@ private slots:
     QVERIFY2(waitFor([&] { return bridge.connected(); }), "连接服务器超时");
     QVERIFY(waitFor([&] { return bridge.rooms().isEmpty(); }));
 
-    // 4) 创建房间（Alice 自动成为座位 0）
-    bridge.createRoom();
+    // 4) 通过「创建房间」弹窗填写自定义房间名创建房间（Alice 自动成为座位 0）
+    auto *createBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("createRoomBtn"));
+    QVERIFY2(createBtn, "找不到创建房间按钮");
+    QTest::mouseClick(
+        win, Qt::LeftButton, Qt::NoModifier,
+        createBtn
+            ->mapToScene(QPointF(createBtn->width() / 2, createBtn->height() / 2))
+            .toPoint());
+    QTest::qWait(150);
+    auto *createDlg =
+        win->findChild<QQuickItem *>(QStringLiteral("createRoomDialog"));
+    auto *roomInput =
+        win->findChild<QQuickItem *>(QStringLiteral("roomNameInput"));
+    auto *roomPlaceholder =
+        win->findChild<QQuickItem *>(QStringLiteral("roomNamePlaceholder"));
+    QVERIFY2(createDlg && roomInput && roomPlaceholder,
+             "找不到创建房间弹窗/房间名输入框");
+    QVERIFY2(createDlg->isVisible(), "点击创建房间应弹出房间名输入框");
+    QCOMPARE(bridge.defaultRoomName(), QStringLiteral("alice的房间"));
+    QCOMPARE(roomPlaceholder->property("text").toString(),
+             QStringLiteral("alice的房间"));
+    shot(win, QStringLiteral("01d_create_room_dialog.png"));
+    roomInput->setProperty("text", QStringLiteral("Alice 的测试房"));
+    auto *confirmBtn = findByObjectName(win->contentItem(),
+                                        QStringLiteral("createRoomConfirmBtn"));
+    QVERIFY2(confirmBtn, "找不到创建房间确认按钮");
+    QTest::mouseClick(
+        win, Qt::LeftButton, Qt::NoModifier,
+        confirmBtn
+            ->mapToScene(
+                QPointF(confirmBtn->width() / 2, confirmBtn->height() / 2))
+            .toPoint());
+    QTest::qWait(100);
+    QVERIFY2(!createDlg->isVisible(), "提交后创建房间弹窗应关闭");
     QVERIFY2(waitFor([&] { return bridge.inRoom(); }), "进入房间超时");
     QCOMPARE(bridge.roomRole(), 1);
-    QVERIFY(waitFor([&] { return bridge.roomName().length() > 0; }));
+    QCOMPARE(bridge.roomName(), QStringLiteral("Alice 的测试房"));
     QTest::qWait(200);
     shot(win, QStringLiteral("02_room_waiting.png"));
 
@@ -516,6 +549,13 @@ private slots:
     QCOMPARE(roomInfo.value(QStringLiteral("p0")).toString(),
              QStringLiteral("carol"));
     QVERIFY(roomInfo.value(QStringLiteral("canJoin")).toBool());
+    // 房间名右侧以较浅颜色显示房间编号
+    auto *roomIdLabel =
+        findByObjectName(win->contentItem(), QStringLiteral("roomIdLabel"));
+    QVERIFY2(roomIdLabel, "找不到大厅房间编号文本");
+    QCOMPARE(roomIdLabel->property("text").toString(),
+             QStringLiteral("#") +
+                 QString::number(roomInfo.value(QStringLiteral("id")).toInt()));
 
     // 16) 点大厅「观战」加入 carol 的房间：只读视图，键盘/鼠标均不能操作棋盘
     auto *watchBtn =
@@ -566,6 +606,26 @@ private slots:
     shot(win, QStringLiteral("16_resize_large.png"));
     win->resize(1240, 820);
     QTest::qWait(150);
+
+    // 18) 创建房间时房间名留空 -> 使用默认名称 <我的名称>的房间
+    bridge.leaveRoom();
+    QVERIFY2(waitFor([&] { return !bridge.inRoom(); }), "离开观战房间超时");
+    QTest::mouseClick(
+        win, Qt::LeftButton, Qt::NoModifier,
+        createBtn
+            ->mapToScene(QPointF(createBtn->width() / 2, createBtn->height() / 2))
+            .toPoint());
+    QTest::qWait(150);
+    QVERIFY2(createDlg->isVisible(), "再次点击创建房间应弹出输入框");
+    roomInput->setProperty("text", QString());
+    QMetaObject::invokeMethod(createDlg, "submit");
+    QVERIFY2(waitFor([&] { return bridge.inRoom(); }), "默认名称建房超时");
+    QCOMPARE(bridge.roomRole(), 1);
+    QCOMPARE(bridge.roomName(), QStringLiteral("alice的房间"));
+    QTest::qWait(250);
+    shot(win, QStringLiteral("18_default_room.png"));
+    bridge.leaveRoom();
+    QVERIFY2(waitFor([&] { return !bridge.inRoom(); }), "离开默认房间超时");
   }
 };
 

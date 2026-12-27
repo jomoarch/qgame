@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -102,27 +104,44 @@ int main(int argc, char *argv[]) {
   }
   const unsigned short port = static_cast<unsigned short>(port_arg);
 
+  // 活动日志：在服务端控制台按事件顺序打印「[YYYY-MM-DD HH:MM:SS] 信息」，
+  // 只显示不写文件。stdout 已切到 UTF-8 代码页，中文正常显示。
+  std::mutex out_mutex;
   server::GameServer srv;
+  srv.on_activity = [&out_mutex](const std::string &text) {
+    const std::time_t now = std::time(nullptr);
+    const std::tm *tm = std::localtime(&now);
+    char stamp[32] = {};
+    if (tm)
+      std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", tm);
+    std::lock_guard<std::mutex> lock(out_mutex);
+    std::printf("[%s] %s\n", stamp, text.c_str());
+    std::fflush(stdout);
+  };
+
   std::string err;
   if (!srv.start(port, &err)) {
     std::fprintf(stderr, "服务器启动失败（端口 %u）：%s\n", port, err.c_str());
     return 1;
   }
 
-  std::printf("墙棋服务器已启动，监听 0.0.0.0:%u\n", port);
-  const std::vector<std::string> ips = local_ipv4();
-  if (ips.empty()) {
-    std::printf(
-        "  未枚举到局域网地址，请在客户端设置里填写 <本机局域网 IP>:%u\n",
-        port);
-  } else {
-    std::printf("  客户端「设置 → 服务器地址」可填：\n");
-    for (const std::string &ip : ips)
-      std::printf("    %s:%u\n", ip.c_str(), port);
-    std::printf("  本机自测也可填 127.0.0.1:%u\n", port);
+  {
+    std::lock_guard<std::mutex> lock(out_mutex);
+    std::printf("墙棋服务器已启动，监听 0.0.0.0:%u\n", port);
+    const std::vector<std::string> ips = local_ipv4();
+    if (ips.empty()) {
+      std::printf(
+          "  未枚举到局域网地址，请在客户端设置里填写 <本机局域网 IP>:%u\n",
+          port);
+    } else {
+      std::printf("  客户端「设置 → 服务器地址」可填：\n");
+      for (const std::string &ip : ips)
+        std::printf("    %s:%u\n", ip.c_str(), port);
+      std::printf("  本机自测也可填 127.0.0.1:%u\n", port);
+    }
+    std::printf("按 Ctrl+C 停止服务器。\n");
+    std::fflush(stdout);
   }
-  std::printf("按 Ctrl+C 停止服务器。\n");
-  std::fflush(stdout);
 
   for (;;) {
 #ifdef _WIN32

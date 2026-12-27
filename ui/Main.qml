@@ -205,6 +205,7 @@ Window {
                 id: lobbyView
                 anchors.fill: parent
                 visible: !game.inRoom
+                onCreateRoomRequested: createRoomDlg.open()
             }
 
             GameView {
@@ -213,6 +214,17 @@ Window {
                 visible: game.inRoom
                 onVisibleChanged: if (visible)
                     Qt.callLater(gameView.activateFocus)
+            }
+        }
+
+        // ---------------- 创建房间弹窗 ----------------
+        CreateRoomDialog {
+            id: createRoomDlg
+            anchors.fill: parent
+            z: 110
+            onClosed: {
+                if (game.inRoom)
+                    gameView.activateFocus();
             }
         }
 

@@ -79,6 +79,7 @@ struct Server::Impl {
   struct Conn {
     asio::ip::tcp::socket sock;
     int id = 0;
+    std::string peer_ip;
     std::array<char, 4> head{};
     std::string body;
     std::deque<std::string> write_q;
@@ -111,7 +112,15 @@ struct Server::Impl {
           if (ec)
             return; // 被关闭（operation_aborted）或其他 accept 错误：停止
                     // accept 循环
+          std::string peer_ip;
+          {
+            asio::error_code ep_ec;
+            const auto ep = s.remote_endpoint(ep_ec);
+            if (!ep_ec)
+              peer_ip = ep.address().to_string();
+          }
           auto c = std::make_shared<Conn>(std::move(s), next_id++);
+          c->peer_ip = std::move(peer_ip);
           asio::error_code ignored;
           c->sock.set_option(asio::ip::tcp::no_delay(true), ignored);
           conns[c->id] = c;
@@ -280,6 +289,12 @@ void Server::close_connection(int conn_id) {
         im.drop(it->second);
     });
   }
+}
+
+std::string Server::peer_address(int conn_id) const {
+  const Impl &im = *impl_;
+  const auto it = im.conns.find(conn_id);
+  return it == im.conns.end() ? std::string() : it->second->peer_ip;
 }
 
 // ================================================================ Client

@@ -66,6 +66,7 @@ if(QGAME_BUILD_UI)
         ui/Pawn.qml
         ui/UiButton.qml
         ui/SettingsDialog.qml
+        ui/CreateRoomDialog.qml
     )
     target_link_libraries(qgame_ui PRIVATE qgame_core Qt6::Quick)
     # Windows GUI 子系统：双击不弹出黑色控制台窗口（无控制台可跟随界面）。
@@ -90,6 +91,7 @@ if(QGAME_BUILD_UI)
           ui/Pawn.qml
           ui/UiButton.qml
           ui/SettingsDialog.qml
+          ui/CreateRoomDialog.qml
       )
       target_include_directories(test_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
       target_link_libraries(test_ui PRIVATE qgame_core Qt6::Quick Qt6::Test)

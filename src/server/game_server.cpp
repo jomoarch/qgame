@@ -45,13 +45,23 @@ std::string sanitize_name(std::string_view raw, int cid) {
 }
 
 std::string sanitize_room_name(std::string_view raw, int room_id) {
-  std::string s = utf8_truncate(strip_control(trim_copy(raw)), 32);
+  std::string s = utf8_truncate(strip_control(trim_copy(raw)), 64);
   if (s.empty())
     s = "房间" + std::to_string(room_id);
   return s;
 }
 
-} // namespace
+// 房间「名称」(#编号)
+std::string room_tag(const std::string &name, int id) {
+  return "「" + name + "」(#" + std::to_string(id) + ")";
+}
+
+// 名称 (IP)；IP 不可用时退化只显示名称
+std::string member_with_ip(const std::string &name, const std::string &ip) {
+  return ip.empty() ? name : name + " (" + ip + ")";
+}
+
+}  // namespace
 
 GameServer::GameServer() : rng_(std::random_device{}()) {
   net_.on_connect = [this](int cid) { handle_connect(cid); };
@@ -97,6 +107,7 @@ void GameServer::stop() {
 void GameServer::handle_connect(int cid) {
   Member m;
   m.id = cid;
+  m.ip = net_.peer_address(cid);
   members_[cid] = m;
 }
 
@@ -104,9 +115,26 @@ void GameServer::handle_disconnect(int cid) {
   const auto mit = members_.find(cid);
   if (mit == members_.end())
     return;
+  const Member before = mit->second;
+  const int rid = before.room;
+  std::string rname;
+  if (const Room *room = find_room(rid))
+    rname = room->name;
   remove_from_room(cid, false);
   members_.erase(mit);
   broadcast_rooms();
+  if (before.hello) {
+    log_activity(member_with_ip(before.name, before.ip) +
+                 " 断开了与服务器的连接");
+    if (rid != 0 && !rname.empty()) {
+      if (before.player)
+        log_activity(before.name + " 离开了房间" + room_tag(rname, rid) +
+                     "（掉线），房间已解散");
+      else
+        log_activity(before.name + " 退出了房间" + room_tag(rname, rid) +
+                     " 的观战（掉线）");
+    }
+  }
 }
 
 void GameServer::handle_message(int cid, const std::string &text) {
@@ -139,6 +167,7 @@ void GameServer::handle(int cid, const json::Value &msg) {
     w["name"] = self.name;
     send_json(cid, w);
     send_json(cid, rooms_json());
+    log_activity(member_with_ip(self.name, self.ip) + " 连接到服务器");
     return;
   }
 
@@ -160,7 +189,20 @@ void GameServer::handle(int cid, const json::Value &msg) {
       send_error(cid, "当前不在房间中");
       return;
     }
+    const Member before = self;
+    const int rid = self.room;
+    std::string rname;
+    if (const Room *room = find_room(rid))
+      rname = room->name;
     remove_from_room(cid, true);
+    if (!rname.empty()) {
+      if (before.player)
+        log_activity(before.name + " 离开了房间" + room_tag(rname, rid) +
+                     "，房间已解散");
+      else
+        log_activity(before.name + " 退出了房间" + room_tag(rname, rid) +
+                     " 的观战");
+    }
     broadcast_rooms();
   } else if (type == "action") {
     do_action(cid, self, msg);
@@ -179,7 +221,10 @@ void GameServer::handle(int cid, const json::Value &msg) {
 
 void GameServer::do_rename(int cid, Member &self, const json::Value &msg) {
   // 改名不需要重连：更新成员名后，刷新他所在房间的成员列表与大厅列表
+  const std::string old_name = self.name;
   self.name = sanitize_name(msg.at("name").as_string(), cid);
+  if (old_name != self.name)
+    log_activity(old_name + " 改名为 " + self.name);
   if (self.room != 0) {
     Room *room = find_room(self.room);
     if (room)
@@ -203,6 +248,7 @@ void GameServer::do_create(int cid, Member &self, const json::Value &msg) {
   self.player = true;
   self.seat = 0;
   send_json(cid, room_json(rooms_[id], self));
+  log_activity(self.name + " 创建了房间" + room_tag(rooms_[id].name, id));
   broadcast_rooms();
 }
 
@@ -233,6 +279,7 @@ void GameServer::do_join(int cid, Member &self, const json::Value &msg) {
     self.player = true;
     self.seat = seat;
     send_room_state(*room);
+    log_activity(self.name + " 加入了房间" + room_tag(room->name, rid));
     if (playing(*room))
       broadcast_game_start(*room);
     broadcast_rooms();
@@ -243,6 +290,7 @@ void GameServer::do_join(int cid, Member &self, const json::Value &msg) {
     self.seat = -1;
     send_room_state(*room);
     request_snapshot(*room, cid);
+    log_activity(self.name + " 开始观战房间" + room_tag(room->name, rid));
     broadcast_rooms();
   } else {
     send_error(cid, "无效的房间角色");
@@ -281,6 +329,24 @@ void GameServer::do_action(int cid, const Member &self,
     if (o != cid)
       send_json(o, fwd);
   }
+  // 活动消息：谁在哪个房间做了什么操作
+  const std::string &t = op.at("t").as_string();
+  const int ax = static_cast<int>(op.at("x").as_int(0));
+  const int ay = static_cast<int>(op.at("y").as_int(0));
+  const int ad = static_cast<int>(op.at("d").as_int(0));
+  std::string what;
+  if (t == "m")
+    what = "移动棋子至 (" + std::to_string(ax + 1) + ", " +
+           std::to_string(ay + 1) + ")";
+  else if (t == "w")
+    what = std::string("放置") + (ad == 0 ? "横墙" : "竖墙") + " (" +
+           std::to_string(ax + 1) + ", " + std::to_string(ay + 1) + ")";
+  else if (t == "r")
+    what = "认输";
+  else
+    what = "执行了操作";
+  log_activity(self.name + " 在房间" + room_tag(room->name, room->id) + " " +
+               what);
 }
 
 void GameServer::do_restart(int cid, const Member &self) {
@@ -300,6 +366,8 @@ void GameServer::do_restart(int cid, const Member &self) {
   json::Value wait = json::Value::object();
   wait["type"] = "restart_wait";
   send_json(cid, wait);
+  log_activity(self.name + " 在房间" + room_tag(room->name, room->id) +
+               " 请求重开对局");
 
   const int other = 1 - self.seat;
   if (room->restart_agree[static_cast<std::size_t>(other)]) {
@@ -459,15 +527,25 @@ void GameServer::broadcast_rooms() {
 void GameServer::broadcast_game_start(Room &room) {
   // 新一局：清空上一局的重开确认，随机决定先手座位
   room.restart_agree = {{false, false}};
+  const int first = pick_first_seat();
   json::Value v = json::Value::object();
   v["type"] = "game_start";
-  v["first"] = pick_first_seat();
+  v["first"] = first;
   for (int s = 0; s < 2; ++s) {
     if (room.seats[s] != 0)
       send_json(room.seats[s], v);
   }
   for (const int oid : room.observers)
     send_json(oid, v);
+  std::string first_name = "座位 " + std::to_string(first + 1);
+  const int first_cid = (first == 0 || first == 1) ? room.seats[first] : 0;
+  if (first_cid != 0) {
+    const auto mit = members_.find(first_cid);
+    if (mit != members_.end())
+      first_name = mit->second.name;
+  }
+  log_activity("房间" + room_tag(room.name, room.id) + " 对局开始，先手：" +
+               first_name);
 }
 
 void GameServer::request_snapshot(const Room &room, int observer_cid) {
@@ -563,6 +641,11 @@ void GameServer::send_error(int cid, const std::string &message) {
   v["type"] = "error";
   v["message"] = message;
   send_json(cid, v);
+}
+
+void GameServer::log_activity(const std::string &text) {
+  if (on_activity)
+    on_activity(text);
 }
 
 } // namespace server

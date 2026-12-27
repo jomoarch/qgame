@@ -3,6 +3,7 @@ import QtQuick
 // 房间界面（大厅）：竖着排列服务器上的房间，点按钮加入对局 / 观战
 Item {
     id: view
+    signal createRoomRequested()
 
     // 头部：标题 + 说明 + 刷新 / 创建
     Item {
@@ -46,10 +47,11 @@ Item {
                 }
             }
             UiButton {
+                objectName: "createRoomBtn"
                 text: "＋ 创建房间"
                 kind: "primary"
                 usable: game.connected
-                onClicked: game.createRoom()
+                onClicked: view.createRoomRequested()
             }
         }
     }
@@ -134,13 +136,31 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 7
 
-                Text {
+                // 房间名 + 右侧较浅颜色的房间编号
+                Item {
                     width: parent.width
-                    text: card.modelData.name
-                    color: "#e9eef7"
-                    font.pixelSize: 16
-                    font.weight: Font.DemiBold
-                    elide: Text.ElideRight
+                    height: roomNameText.implicitHeight
+
+                    Text {
+                        id: roomNameText
+                        width: Math.min(implicitWidth, parent.width - roomIdLabel.width - 8)
+                        text: card.modelData.name
+                        color: "#e9eef7"
+                        font.pixelSize: 16
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        id: roomIdLabel
+                        objectName: "roomIdLabel"
+                        anchors.left: roomNameText.right
+                        anchors.leftMargin: 8
+                        anchors.verticalCenter: roomNameText.verticalCenter
+                        text: "#" + card.modelData.id
+                        color: "#75849b"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
                 }
                 Row {
                     spacing: 7

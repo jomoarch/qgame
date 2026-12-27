@@ -43,6 +43,9 @@ public:
   bool send(int conn_id, const std::string &message);
   // 线程安全。主动关闭某连接（会触发 on_disconnect）。
   void close_connection(int conn_id);
+  // 对端 IP 文本（IPv4，如 "192.168.1.23"）；连接不存在返回空串。
+  // 建议在 on_connect / on_message 回调（IO 线程）中调用。
+  std::string peer_address(int conn_id) const;
 
 private:
   struct Impl;

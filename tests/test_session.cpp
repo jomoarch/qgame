@@ -163,6 +163,11 @@ static void raw_observer_checks(std::uint16_t port, int room_id) {
 int main() {
   const std::uint16_t kPort = 19201;
   server::GameServer server;
+  // 服务端控制台日志通过 on_activity 回调按顺序输出（这里用 Recorder 收集并断言）
+  auto srvLog = std::make_shared<Recorder>();
+  server.on_activity = [srvLog](const std::string &text) {
+    srvLog->add(text);
+  };
   std::string err;
   if (!server.start(kPort, &err)) {
     std::printf("server start failed: %s\n", err.c_str());
@@ -174,10 +179,13 @@ int main() {
   a.sess->connect("127.0.0.1", kPort, "alice");
   CHECK(a.rec->wait("ev connected", 5000));
   CHECK(a.rec->wait("\"type\":\"rooms\"", 3000)); // welcome 后立即推送大厅列表
+  // 服务端活动日志：连接事件（名称 + IP）
+  CHECK(srvLog->wait("alice (127.0.0.1) 连接到服务器", 3000));
 
   Node b("bob");
   b.sess->connect("127.0.0.1", kPort, "bob");
   CHECK(b.rec->wait("ev connected", 5000));
+  CHECK(srvLog->wait("bob (127.0.0.1) 连接到服务器", 3000));
 
   // ---------------------------------------------------------- 创建房间
   a.sess->create_room("测试房");
@@ -198,9 +206,18 @@ int main() {
   // ---------------------------------------------------------- 第二名玩家加入 →
   // 开局
   const int first_room = a.sess->room_id();
+  CHECK(srvLog->wait("alice 创建了房间「测试房」(#" +
+                         std::to_string(first_room) + ")",
+                     3000));
   b.sess->join_room(first_room, false);
   CHECK(b.rec->wait("\"role\":\"player\"", 3000));
   CHECK(b.sess->role() == Role::Player && b.sess->seat() == 1);
+  CHECK(srvLog->wait("bob 加入了房间「测试房」(#" +
+                         std::to_string(first_room) + ")",
+                     3000));
+  CHECK(srvLog->wait("房间「测试房」(#" + std::to_string(first_room) +
+                         ") 对局开始，先手：",
+                     3000));
   CHECK(a.rec->wait("ev game_start", 4000));
   CHECK(b.rec->wait("ev game_start", 4000));
   CHECK(a.sess->game_started() && b.sess->game_started());
@@ -227,6 +244,9 @@ int main() {
   CHECK(a.sess->move(4, 1));
   CHECK(a.rec->wait(act(0), 1500)); // 本地操作立即生效
   CHECK(b.rec->wait(act(0), 4000));
+  CHECK(srvLog->wait("alice 在房间「测试房」(#" +
+                         std::to_string(first_room) + ") 移动棋子至 (5, 2)",
+                     4000));
   CHECK(snap_eq(*a.sess, *b.sess));
   CHECK(b.sess->snapshot_json().find("\"turn\":1") != std::string::npos);
 
@@ -234,6 +254,9 @@ int main() {
   b.rec->clear();
   CHECK(b.sess->place_wall(4, 4, 1));
   CHECK(a.rec->wait(act(1), 4000));
+  CHECK(srvLog->wait("bob 在房间「测试房」(#" +
+                         std::to_string(first_room) + ") 放置竖墙 (5, 5)",
+                     4000));
   CHECK(snap_eq(*a.sess, *b.sess));
   CHECK(!b.sess->place_wall(0, 0, 0)); // 不是自己的回合
 
@@ -255,6 +278,9 @@ int main() {
   c.sess->join_room(first_room, true);
   CHECK(c.rec->wait("\"role\":\"observer\"", 3000));
   CHECK(c.sess->role() == Role::Observer && c.sess->seat() == -1);
+  CHECK(srvLog->wait("carol 开始观战房间「测试房」(#" +
+                         std::to_string(first_room) + ")",
+                     3000));
   CHECK(c.rec->wait("ev snapshot:", 4000)); // 收到了玩家提供的快照
   CHECK(c.sess->game_started());
   CHECK(snap_eq(*c.sess, *a.sess));
@@ -307,6 +333,9 @@ int main() {
   CHECK(a.sess->restart()); // 单方请求：只登记不重开
   CHECK(a.rec->wait("ev restart_wait", 3000));
   CHECK(b.rec->wait("ev restart_request:0", 3000));
+  CHECK(srvLog->wait("alice 在房间「测试房」(#" +
+                         std::to_string(first_room) + ") 请求重开对局",
+                     3000));
   CHECK(a.rec->count("ev game_start") == 0);
   CHECK(b.rec->count("ev game_start") == 0);
   CHECK(c.rec->count("ev game_start") == 0);
@@ -346,6 +375,9 @@ int main() {
   CHECK(a.rec->wait(act(0), 1500));
   CHECK(b.rec->wait(act(0), 4000));
   CHECK(c.rec->wait(act(0), 4000));
+  CHECK(srvLog->wait("alice 在房间「测试房」(#" +
+                         std::to_string(first_room) + ") 认输",
+                     4000));
   CHECK(snap_eq(*b.sess, *c.sess));
   CHECK(b.sess->snapshot_json().find("\"status\":1") != std::string::npos);
   CHECK(b.sess->snapshot_json().find("\"winner\":1") != std::string::npos);
@@ -360,6 +392,9 @@ int main() {
   CHECK(b.rec->wait("ev room:</left>", 3000)); // 离开者收到 left
   CHECK(a.rec->wait("ev room:</left>", 3000)); // 其他人收到 room_closed
   CHECK(c.rec->wait("ev room:</left>", 3000));
+  CHECK(srvLog->wait("bob 离开了房间「测试房」(#" +
+                         std::to_string(first_room) + ")，房间已解散",
+                     3000));
   CHECK(a.sess->role() == Role::None && a.sess->room_id() == 0);
   CHECK(b.sess->role() == Role::None && b.sess->room_id() == 0);
   CHECK(c.sess->role() == Role::None && c.sess->room_id() == 0);
@@ -401,6 +436,10 @@ int main() {
   b.sess->disconnect();
   CHECK(b.sess->role() == Role::None);
   CHECK(a.rec->wait("ev room:</left>", 4000));
+  CHECK(srvLog->wait("bob (127.0.0.1) 断开了与服务器的连接", 4000));
+  CHECK(srvLog->wait("bob 离开了房间「第二局」(#" +
+                         std::to_string(second_room) + ")（掉线），房间已解散",
+                     4000));
   CHECK(a.sess->role() == Role::None && a.sess->room_id() == 0);
 
   // ---------------------------------------------------------- 重连
@@ -476,6 +515,25 @@ int main() {
   }
   CHECK(n0 > 0 && n1 > 0);
   std::printf("first-seat over 40 random rounds: seat0=%d seat1=%d\n", n0, n1);
+
+  // ---------------------------------------------------------- 观战者主动退出 /
+  // 活动消息
+  Node d("dave");
+  d.sess->connect("127.0.0.1", kPort, "dave");
+  CHECK(d.rec->wait("ev connected", 5000));
+  const int last_room = a.sess->room_id();
+  d.sess->join_room(last_room, true);
+  CHECK(srvLog->wait("dave 开始观战房间「先手测试」(#" +
+                         std::to_string(last_room) + ")",
+                     4000));
+  CHECK(d.rec->wait("ev snapshot:", 4000));
+  d.sess->leave_room();
+  CHECK(d.rec->wait("ev room:</left>", 3000));
+  CHECK(srvLog->wait("dave 退出了房间「先手测试」(#" +
+                         std::to_string(last_room) + ") 的观战",
+                     4000));
+  d.sess->disconnect();
+  CHECK(srvLog->wait("dave (127.0.0.1) 断开了与服务器的连接", 4000));
 
   std::printf("test_session: %d checks, %d failed\n", g_checks, g_fail);
   if (g_fail > 0) {

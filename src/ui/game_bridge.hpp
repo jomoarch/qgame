@@ -46,6 +46,8 @@ class GameBridge : public QObject {
   Q_PROPERTY(QVariantMap board READ board NOTIFY boardChanged)
   Q_PROPERTY(bool canAct READ canAct NOTIFY boardChanged)
   Q_PROPERTY(QString lastMoveText READ lastMoveText NOTIFY lastMoveChanged)
+  // 创建房间留空时使用的默认名称：<我的名称>的房间
+  Q_PROPERTY(QString defaultRoomName READ defaultRoomName NOTIFY myNameChanged)
   Q_PROPERTY(QString settingsPath READ settingsPath CONSTANT)
 
 public:
@@ -70,6 +72,7 @@ public:
   QVariantMap board() const { return board_; }
   bool canAct() const { return canAct_; }
   QString lastMoveText() const { return lastMoveText_; }
+  QString defaultRoomName() const;
   QString settingsPath() const { return settingsPath_; }
 
   // 保存设置：返回空串表示成功，否则是给用户看的错误提示。
@@ -78,7 +81,8 @@ public:
   Q_INVOKABLE QString applySettings(const QString &server, const QString &name);
   Q_INVOKABLE void reconnect();
   Q_INVOKABLE void refreshRooms();
-  Q_INVOKABLE void createRoom();
+  // 创建房间：roomName 留空时使用 defaultRoomName
+  Q_INVOKABLE void createRoom(const QString &roomName = QString());
   Q_INVOKABLE void joinRoom(int roomId, bool asObserver);
   Q_INVOKABLE void leaveRoom();
 

@@ -370,6 +370,13 @@ QString GameBridge::seatName(int seat) const {
   return n.isEmpty() ? QStringLiteral("座位 %1").arg(seat) : n;
 }
 
+// ---------------------------------------------------------------- 创建房间
+
+QString GameBridge::defaultRoomName() const {
+  return name_.isEmpty() ? QStringLiteral("房间")
+                         : name_ + QStringLiteral("的房间");
+}
+
 void GameBridge::clearRoomState() {
   inRoom_ = false;
   roomName_.clear();
@@ -459,8 +466,11 @@ void GameBridge::refreshBoard() {
 
 void GameBridge::refreshRooms() { session_.request_rooms(); }
 
-void GameBridge::createRoom() {
-  session_.create_room((name_ + QStringLiteral("的房间")).toStdString());
+void GameBridge::createRoom(const QString &roomName) {
+  QString nm = roomName.trimmed();
+  if (nm.isEmpty())
+    nm = defaultRoomName();
+  session_.create_room(nm.toStdString());
 }
 
 void GameBridge::joinRoom(int roomId, bool asObserver) {
