@@ -699,8 +699,8 @@ private slots:
                                     QStringLiteral("offlineTwoPlayerBtn"));
     auto *aiBtn =
         findByObjectName(win->contentItem(), QStringLiteral("offlineAiBtn"));
-    QVERIFY2(twoBtn && aiBtn && !aiBtn->property("usable").toBool(),
-             "双人同屏入口 / 人机占位应存在");
+    QVERIFY2(twoBtn && aiBtn && aiBtn->property("usable").toBool(),
+             "双人同屏与人机对战入口应均可用");
     clickItem(twoBtn);
     QVERIFY2(!menu->isVisible(), "选择玩法后菜单应关闭");
     QCOMPARE(bridge.offlineKind(), 1);
@@ -772,6 +772,114 @@ private slots:
     QCOMPARE(bridge.offlineKind(), 0);
     QVERIFY(!bridge.inGame());
     QVERIFY(!bridge.started());
+  }
+
+  void offlineVsAi() {
+    // 点顶栏「离线对战」->「人机对战」，验证随机先手、AI 思考状态、
+    // 引擎着法落地与取消/退出线程安全。
+    QFile::remove(iniPath_);
+    GameBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("game"), &bridge);
+    engine.load(QUrl(QStringLiteral("qrc:/ui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml 加载失败");
+    auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(win);
+    QVERIFY(QTest::qWaitForWindowExposed(win));
+    win->requestActivate();
+    const bool active = QTest::qWaitForWindowActive(win, 3000);
+    qInfo() << "vs ai window active:" << active;
+    QTest::qWait(150);
+
+    auto clickItem = [&](QQuickItem *item) {
+      QTest::mouseClick(
+          win, Qt::LeftButton, Qt::NoModifier,
+          item->mapToScene(QPointF(item->width() / 2, item->height() / 2))
+              .toPoint());
+      QTest::qWait(80);
+    };
+    auto *offBtn =
+        win->findChild<QQuickItem *>(QStringLiteral("offlineButton"));
+    auto *menu = win->findChild<QQuickItem *>(QStringLiteral("offlineMenu"));
+    QVERIFY2(offBtn && menu, "找不到离线按钮/菜单");
+    clickItem(offBtn);
+    auto *aiBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("offlineAiBtn"));
+    QVERIFY2(aiBtn && aiBtn->property("usable").toBool(), "人机入口应可用");
+    clickItem(aiBtn);
+    QCOMPARE(bridge.offlineKind(), 2);
+    QVERIFY(bridge.inGame());
+    QVERIFY(bridge.started());
+    QCOMPARE(bridge.seat0Name() == QStringLiteral("你") &&
+                 bridge.seat1Name() == QStringLiteral("电脑"),
+             bridge.mySeat() == 0);
+    auto *bv = win->findChild<QQuickItem *>(QStringLiteral("boardView"));
+    QVERIFY(bv);
+
+    // 随机先手：连续重开（同时覆盖取消未完成的 AI 搜索），人/电脑先手都应出现；
+    // 仅电脑先手时开局才自动思考，人先手时可以直接操作。
+    QCOMPARE(bridge.mySeat(), 0);
+    bool sawHumanFirst = false, sawAiFirst = false;
+    for (int i = 0; i < 20; ++i) {
+      const int t = bridge.board().value(QStringLiteral("turn")).toInt();
+      if (t == bridge.mySeat()) {
+        sawHumanFirst = true;
+        QVERIFY2(!bridge.aiThinking(), "人先手时电脑不应自动思考");
+        QVERIFY(bridge.canAct());
+      } else {
+        sawAiFirst = true;
+        QVERIFY2(bridge.aiThinking(), "电脑先手时应自动开始思考");
+        QVERIFY(!bridge.canAct());
+      }
+      QVERIFY(bridge.restart());
+      QTest::qWait(25);
+    }
+    QVERIFY2(sawHumanFirst && sawAiFirst,
+             "人机先手应随机（20 次采样未见人先手与电脑先手）");
+
+    // 完整走一局中的一步：无论人先手还是电脑先手，都应回到可操作状态
+    const int first = bridge.board().value(QStringLiteral("turn")).toInt();
+    const int human = bridge.mySeat();
+    const int ai = 1 - human;
+    if (first == human) {
+      pressKey(win, bv, Qt::Key_D);
+      QCOMPARE(pawnAt(bridge, human), QPoint(5, human == 0 ? 0 : 8));
+      QVERIFY2(bridge.aiThinking(), "人走子后电脑应开始思考");
+      QVERIFY2(!bridge.canAct(), "电脑思考期间不能操作棋盘");
+      QVERIFY2(bv->property("hint").toString().contains(
+                   QStringLiteral("电脑思考中")),
+               "电脑思考提示缺失");
+    } else {
+      QVERIFY2(bridge.aiThinking(), "电脑先手时应自动开始思考");
+      QVERIFY(!bridge.canAct());
+    }
+    const QPoint aiBefore = pawnAt(bridge, ai);
+    const int wallsBefore = wallsOf(bridge).size();
+    QVERIFY2(waitFor([&] { return !bridge.aiThinking(); }, 5000),
+             "电脑思考超时");
+    QVERIFY2(
+        waitFor(
+            [&] {
+              return bridge.board().value(QStringLiteral("turn")).toInt() ==
+                     human;
+            },
+            2000),
+        "电脑未交还回合");
+    QVERIFY2(pawnAt(bridge, ai) != aiBefore ||
+                 wallsOf(bridge).size() > wallsBefore,
+             "电脑应走出合法着法");
+    QVERIFY(bridge.canAct());
+    shot(win, QStringLiteral("20_offline_vs_ai.png"));
+
+    // 退出离线：线程已回收
+    clickItem(offBtn);
+    auto *exitBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("offlineExitBtn"));
+    QVERIFY2(exitBtn && exitBtn->isVisible(), "离线菜单应显示退出入口");
+    clickItem(exitBtn);
+    QCOMPARE(bridge.offlineKind(), 0);
+    QVERIFY(!bridge.inGame());
+    QVERIFY(!bridge.aiThinking());
   }
 };
 

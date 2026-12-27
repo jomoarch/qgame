@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "common/json.hpp"
+#include "ui/ai_adapter.hpp"
 
 namespace {
 
@@ -86,6 +87,8 @@ GameBridge::GameBridge(QObject *parent) : QObject(parent) {
 }
 
 GameBridge::~GameBridge() {
+  stopAi();
+  aiEngine_.reset();
   // 先摘掉回调再销毁会话（会话析构会 join IO 线程）
   session_.on_connected = nullptr;
   session_.on_disconnected = nullptr;
@@ -414,22 +417,19 @@ int GameBridge::activeSeat() const {
 // ---------------------------------------------------------------- 离线模式
 
 void GameBridge::startOffline(int kind) {
-  if (kind != 1) {
-    emit toast(QStringLiteral("人机模式尚未接入，请先体验双人同屏"));
+  if (kind != 1 && kind != 2) {
+    emit toast(QStringLiteral("未知的离线玩法"));
     return;
   }
+  stopAi();
   if (inRoom_)
     session_.leave_room();
 
-  offlineKind_ = 1;
+  offlineKind_ = kind;
   inRoom_ = false;
-  roomRole_ = 1; // 复用玩家视角：允许操作棋盘，但双人模式不显示"你"标签
-  mySeat_ = -1;  // 无固定的"我方座位"，由 activeSeat 跟随当前回合
+  roomRole_ = 1; // 复用玩家视角：允许操作棋盘，双人模式不显示"你"标签
   roomPlaying_ = true;
   started_ = true;
-  roomName_ = QStringLiteral("离线 · 双人同屏");
-  seat0Name_ = QStringLiteral("蓝方");
-  seat1Name_ = QStringLiteral("橙方");
   observers_.clear();
 
   boardCopy_.reset();
@@ -437,21 +437,120 @@ void GameBridge::startOffline(int kind) {
   boardCopy_.set_turn(first);
   lastMoveText_.clear();
   emit lastMoveChanged();
-  emit offlineKindChanged();
-  emit roomChanged();
-  refreshBoard();
-  emit gameReset();
-  emit toast(first == 0 ? QStringLiteral("本局蓝方先手")
-                        : QStringLiteral("本局橙方先手"));
+
+  if (kind == 2) {
+    // 座位固定：人执蓝（座位 0），电脑执橙（座位 1）；
+    // 先手与座位解耦，每局随机决定谁先走，仅电脑先手时自动触发 AI 思考。
+    humanSeat_ = 0;
+    aiSeat_ = 1;
+    mySeat_ = humanSeat_;
+    roomName_ = QStringLiteral("离线 · 人机对战");
+    seat0Name_ = QStringLiteral("你");
+    seat1Name_ = QStringLiteral("电脑");
+    emit offlineKindChanged();
+    emit roomChanged();
+    refreshBoard();
+    emit gameReset();
+    emit toast(first == humanSeat_ ? QStringLiteral("本局你先手")
+                                   : QStringLiteral("本局电脑先手"));
+    if (first == aiSeat_)
+      scheduleAi();
+  } else {
+    mySeat_ = -1; // 无固定的"我方座位"，由 activeSeat 跟随当前回合
+    aiSeat_ = -1;
+    humanSeat_ = -1;
+    roomName_ = QStringLiteral("离线 · 双人同屏");
+    seat0Name_ = QStringLiteral("蓝方");
+    seat1Name_ = QStringLiteral("橙方");
+    emit offlineKindChanged();
+    emit roomChanged();
+    refreshBoard();
+    emit gameReset();
+    emit toast(first == 0 ? QStringLiteral("本局蓝方先手")
+                          : QStringLiteral("本局橙方先手"));
+  }
 }
 
 void GameBridge::exitOffline() {
   if (offlineKind_ == 0)
     return;
+  stopAi();
+  aiSeat_ = -1;
+  humanSeat_ = -1;
   offlineKind_ = 0;
   boardCopy_.reset();
   clearRoomState();
   emit offlineKindChanged();
+}
+
+void GameBridge::stopAi() {
+  if (aiThread_.joinable()) {
+    ++aiGeneration_; // 使旧搜索的回投递失效
+    if (aiEngine_)
+      aiEngine_->stop();
+    aiThread_.join();
+    if (aiEngine_)
+      aiEngine_->clear_stop();
+  }
+  aiBusy_ = false;
+}
+
+void GameBridge::scheduleAi() {
+  if (offlineKind_ != 2 || aiSeat_ < 0 ||
+      boardCopy_.status() != quoridor::Status::Playing ||
+      boardCopy_.turn() != aiSeat_)
+    return;
+  stopAi();
+  if (!aiEngine_) {
+    aiEngine_ = std::make_unique<ai::EngineAi>(
+        static_cast<unsigned long>(QRandomGenerator::global()->generate()));
+  }
+  aiBoardSnapshot_ = boardCopy_;
+  const std::uint64_t gen = ++aiGeneration_;
+  const int seat = aiSeat_;
+  aiBusy_ = true;
+  emit aiThinkingChanged();
+  refreshBoard();
+
+  aiThread_ = std::thread([this, gen, seat, snap = aiBoardSnapshot_]() {
+    const ai::EngineResult res = aiEngine_->choose(snap, seat);
+    dispatch([this, gen, res, seat]() {
+      if (gen != aiGeneration_)
+        return;
+      aiBusy_ = false;
+      emit aiThinkingChanged();
+      if (!res.ok || offlineKind_ != 2 ||
+          boardCopy_.status() != quoridor::Status::Playing ||
+          boardCopy_.turn() != seat || !boardCopy_.is_legal(seat, res.action)) {
+        refreshBoard();
+        return;
+      }
+      applyAiAction(res.action);
+    });
+  });
+}
+
+void GameBridge::applyAiAction(const quoridor::Action &a) {
+  const int seat = aiSeat_;
+  if (!boardCopy_.apply(seat, a)) {
+    refreshBoard();
+    return;
+  }
+  if (a.type == quoridor::OpType::Move) {
+    lastMoveText_ = QStringLiteral("%1 移动至 (%2, %3)")
+                        .arg(seatName(seat))
+                        .arg(a.x + 1)
+                        .arg(a.y + 1);
+  } else if (a.type == quoridor::OpType::Wall) {
+    lastMoveText_ =
+        QStringLiteral("%1 在 (%2, %3) 放置%4")
+            .arg(seatName(seat))
+            .arg(a.x + 1)
+            .arg(a.y + 1)
+            .arg(a.dir == 0 ? QStringLiteral("横墙") : QStringLiteral("竖墙"));
+  }
+  emit lastMoveChanged();
+  refreshBoard();
 }
 
 // ---------------------------------------------------------------- 棋盘视图
@@ -507,9 +606,12 @@ void GameBridge::refreshBoard() {
 
   const int turn = static_cast<int>(snap.at("turn").as_int(0));
   const int status = static_cast<int>(snap.at("status").as_int(0));
-  const int seat = offlineKind_ == 1 ? boardCopy_.turn() : session_.seat();
-  const bool act = offlineKind_ == 1
-                       ? (started_ && status == 0 && turn == seat)
+  const int seat = offlineKind_ == 1   ? boardCopy_.turn()
+                   : offlineKind_ == 2 ? humanSeat_
+                                       : session_.seat();
+  const bool act = offlineKind_ == 1 ? (started_ && status == 0 && turn == seat)
+                   : offlineKind_ == 2
+                       ? (started_ && status == 0 && turn == seat && !aiBusy_)
                        : (session_.role() == client::Role::Player &&
                           session_.game_started() && status == 0 &&
                           turn == seat && session_.room_id() != 0);
@@ -559,6 +661,8 @@ bool GameBridge::movePawn(int x, int y) {
       emit lastMoveChanged();
     }
     refreshBoard();
+    if (ok && offlineKind_ == 2)
+      scheduleAi();
     return ok;
   }
   const bool ok = session_.move(x, y);
@@ -581,6 +685,8 @@ bool GameBridge::placeWall(int x, int y, int dir) {
       emit lastMoveChanged();
     }
     refreshBoard();
+    if (ok && offlineKind_ == 2)
+      scheduleAi();
     return ok;
   }
   const bool ok = session_.place_wall(x, y, dir);

@@ -349,6 +349,8 @@ Item {
             return "对局已结束，可以重开或离开房间";
         if (!isPlayer)
             return "观战模式 · 只读，不能操作棋盘";
+        if (game.aiThinking)
+            return "电脑思考中…";
         if (!canAct)
             return "等待对手走棋…";
         if (mode === 0) {

@@ -156,7 +156,7 @@ Window {
                 Text {
                     id: offlineLabel
                     anchors.centerIn: parent
-                    text: game.offlineKind !== 0 ? "离线 · 双人" : "离线对战"
+                    text: game.offlineKind === 2 ? "离线 · 人机" : game.offlineKind === 1 ? "离线 · 双人" : "离线对战"
                     color: game.offlineKind !== 0 ? "#ddd6fe" : "#d7dfeb"
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
@@ -290,9 +290,12 @@ Window {
                 UiButton {
                     objectName: "offlineAiBtn"
                     width: parent.width
-                    text: "人机对战（待接入）"
-                    kind: "chipOff"
-                    usable: false
+                    text: "人机对战"
+                    kind: "chipOn"
+                    onClicked: {
+                        offlineMenu.visible = false;
+                        game.startOffline(2);
+                    }
                 }
                 UiButton {
                     objectName: "offlineExitBtn"

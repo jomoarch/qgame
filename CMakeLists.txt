@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(qgame LANGUAGES CXX)
+project(qgame LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,27 @@ if(WIN32)
   target_link_libraries(qgame_core PRIVATE ws2_32 mswsock)
 endif()
 
+# 第三方墙棋引擎（MIT，scascino404/quoridor）：纯 C89 规则库 + alpha-beta AI（pthread）。
+# 只取规则与搜索模块，SDL 前端不使用。
+add_library(qr_engine STATIC
+  third_party/quoridor/src/quoridor.c
+  third_party/quoridor/src/ai.c
+  third_party/quoridor/src/atomics.c
+)
+target_include_directories(qr_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/quoridor/src)
+target_compile_options(qr_engine PRIVATE -pthread)
+if(WIN32)
+  target_link_libraries(qr_engine PUBLIC -pthread)
+else()
+  target_link_libraries(qr_engine PUBLIC pthread)
+endif()
+
 enable_testing()
+
+add_executable(test_ai_adapter tests/test_ai_adapter.cpp src/ui/ai_adapter.cpp)
+target_include_directories(test_ai_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_ai_adapter PRIVATE qgame_core qr_engine)
+add_test(NAME test_ai_adapter COMMAND test_ai_adapter)
 
 add_executable(test_kernel tests/test_kernel.cpp)
 target_link_libraries(test_kernel PRIVATE qgame_core)
@@ -53,6 +73,8 @@ if(QGAME_BUILD_UI)
       src/ui/main.cpp
       src/ui/game_bridge.hpp
       src/ui/game_bridge.cpp
+      src/ui/ai_adapter.hpp
+      src/ui/ai_adapter.cpp
     )
     # QML 打进 qrc（前缀 /ui），所以可以单文件分发；exe 旁不放 qml 源文件也能跑。
     qt_add_resources(qgame_ui "qgame_qml"
@@ -68,7 +90,7 @@ if(QGAME_BUILD_UI)
         ui/SettingsDialog.qml
         ui/CreateRoomDialog.qml
     )
-    target_link_libraries(qgame_ui PRIVATE qgame_core Qt6::Quick)
+    target_link_libraries(qgame_ui PRIVATE qgame_core qr_engine Qt6::Quick)
     # Windows GUI 子系统：双击不弹出黑色控制台窗口（无控制台可跟随界面）。
     set_target_properties(qgame_ui PROPERTIES WIN32_EXECUTABLE TRUE MACOSX_BUNDLE FALSE)
 
@@ -79,6 +101,8 @@ if(QGAME_BUILD_UI)
         tests/test_ui.cpp
         src/ui/game_bridge.hpp
         src/ui/game_bridge.cpp
+        src/ui/ai_adapter.hpp
+        src/ui/ai_adapter.cpp
       )
       qt_add_resources(test_ui "qgame_qml_test"
         PREFIX "/ui"
@@ -94,7 +118,7 @@ if(QGAME_BUILD_UI)
           ui/CreateRoomDialog.qml
       )
       target_include_directories(test_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-      target_link_libraries(test_ui PRIVATE qgame_core Qt6::Quick Qt6::Test)
+      target_link_libraries(test_ui PRIVATE qgame_core qr_engine Qt6::Quick Qt6::Test)
       set_target_properties(test_ui PROPERTIES WIN32_EXECUTABLE FALSE MACOSX_BUNDLE FALSE)
       add_test(NAME test_ui COMMAND test_ui)
       # 离屏 + 软件渲染即可跑通（无需真实显示器）；把 Qt 的 bin 目录加到 PATH，

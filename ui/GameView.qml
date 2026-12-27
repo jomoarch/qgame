@@ -12,6 +12,15 @@ Item {
 
     readonly property bool isOffline: game.offlineKind !== 0
     readonly property bool isLocal2P: game.offlineKind === 1
+    readonly property bool isVsAi: game.offlineKind === 2
+
+    readonly property string rulesText: {
+        var lead = isVsAi ? "人机对战：你与电脑轮流操作，每局先手随机决定，电脑使用内置搜索引擎。\n" : isLocal2P ? "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" : "";
+        var seats = isLocal2P ? "蓝墙 = 蓝方，橙墙 = 橙方" : "蓝墙 = 座位 1，橙墙 = 座位 2";
+        if (compactSide)
+            return "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；" + seats + "；" + (isOffline ? "重开随机先手。" : "认输单方生效，重开需双方确认。");
+        return lead + "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + seats + "；预览绿色可行、红色不可行。\n" + (isOffline ? "认输：单方点击立即生效；重开：立即重新随机先手。" : "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。");
+    }
 
     readonly property real sideW: 292
     readonly property real colGap: 24
@@ -246,7 +255,7 @@ Item {
                 Text {
                     id: roleText
                     anchors.centerIn: parent
-                    text: gv.isLocal2P ? ("双人同屏 · " + (gv.turn === 0 ? "蓝方" : "橙方")) : (game.roomRole === 2 ? "观战" : ("玩家 · 座位 " + (game.mySeat + 1)))
+                    text: gv.isLocal2P ? ("双人同屏 · " + (gv.turn === 0 ? "蓝方" : "橙方")) : (gv.isVsAi ? ("人机 · 你是" + (game.mySeat === 0 ? "蓝方" : "橙方")) : (game.roomRole === 2 ? "观战" : ("玩家 · 座位 " + (game.mySeat + 1))))
                     color: gv.isLocal2P ? (gv.turn === 0 ? "#bfdbfe" : "#fed7aa") : (game.roomRole === 2 ? "#b8c4d6" : (game.mySeat === 1 ? "#fed7aa" : "#bfdbfe"))
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
@@ -457,7 +466,7 @@ Item {
             // 规则与操作说明（窗口较矮时用精简版，保证侧栏完整可见）
             Text {
                 width: gv.sideW
-                text: gv.isLocal2P ? (gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 蓝方，橙墙 = 橙方；重开随机先手。" : "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" + "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 蓝方，橙墙 = 橙方；预览绿色可行、红色不可行。\n" + "认输：当前行棋方认输即结束；重开：立即重新随机先手。") : (gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 座位 1，橙墙 = 座位 2；认输单方生效，重开需双方确认。" : "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 座位 1，橙墙 = 座位 2；预览绿色可行、红色不可行。\n" + "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。")
+                text: gv.rulesText
                 color: "#75839a"
                 font.pixelSize: 12
                 lineHeight: 1.5

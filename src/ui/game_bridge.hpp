@@ -23,11 +23,18 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <thread>
 
 #include "client/game_session.hpp"
 #include "game/quoridor.hpp"
+
+namespace ai {
+class EngineAi;
+}
 
 class GameBridge : public QObject {
   Q_OBJECT
@@ -44,10 +51,11 @@ class GameBridge : public QObject {
       int roomRole READ roomRole NOTIFY roomChanged) // 0 无 / 1 玩家 / 2 观战
   Q_PROPERTY(int mySeat READ mySeat NOTIFY roomChanged) // 玩家座位 0/1，否则 -1
   Q_PROPERTY(int offlineKind READ offlineKind NOTIFY
-                 offlineKindChanged) // 0 在线 / 1 离线双人 / 2 预留人机
+                 offlineKindChanged) // 0 在线 / 1 离线双人 / 2 离线人机
   Q_PROPERTY(bool inGame READ inGame NOTIFY roomChanged)
   Q_PROPERTY(
       int activeSeat READ activeSeat NOTIFY boardChanged) // 当前可操作座位
+  Q_PROPERTY(bool aiThinking READ aiThinking NOTIFY aiThinkingChanged)
   Q_PROPERTY(bool started READ started NOTIFY roomChanged)
   Q_PROPERTY(QString seat0Name READ seat0Name NOTIFY roomChanged)
   Q_PROPERTY(QString seat1Name READ seat1Name NOTIFY roomChanged)
@@ -77,6 +85,7 @@ public:
   int offlineKind() const { return offlineKind_; }
   bool inGame() const { return inRoom_ || offlineKind_ != 0; }
   int activeSeat() const;
+  bool aiThinking() const { return aiBusy_; }
   bool started() const { return started_; }
   QString seat0Name() const { return seat0Name_; }
   QString seat1Name() const { return seat1Name_; }
@@ -97,7 +106,7 @@ public:
   Q_INVOKABLE void createRoom(const QString &roomName = QString());
   Q_INVOKABLE void joinRoom(int roomId, bool asObserver);
   Q_INVOKABLE void leaveRoom();
-  // 离线模式：kind 1 = 本地双人（随机先手）；kind 2 = 人机（尚未接入）
+  // 离线模式：kind 1 = 本地双人，kind 2 = 人机（均随机先手）
   Q_INVOKABLE void startOffline(int kind);
   Q_INVOKABLE void exitOffline();
 
@@ -117,6 +126,7 @@ signals:
   void myNameChanged();
   void serverChanged();
   void offlineKindChanged();
+  void aiThinkingChanged();
   void connectionChanged();
   void roomsChanged();
   void roomChanged();
@@ -144,9 +154,20 @@ private:
   void clearRoomState();
   void refreshBoard();
   QString seatName(int seat) const;
+  void stopAi();     // 中止并回收当前 AI 搜索线程（UI 线程调用）
+  void scheduleAi(); // 为 aiSeat_ 发起一次异步搜索
+  void applyAiAction(const quoridor::Action &a);
 
   client::GameSession session_;
   quoridor::Game boardCopy_; // 同步会话快照的本地副本：算合法落点 / 墙预判
+
+  std::unique_ptr<ai::EngineAi> aiEngine_;
+  std::thread aiThread_;
+  quoridor::Game aiBoardSnapshot_;
+  std::uint64_t aiGeneration_ = 0;
+  int aiSeat_ = -1;
+  int humanSeat_ = -1;
+  bool aiBusy_ = false;
 
   QString settingsPath_;
   QString server_;
