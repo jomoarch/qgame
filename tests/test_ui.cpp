@@ -22,6 +22,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 
+#include <functional>
 #include <memory>
 
 #include "client/game_session.hpp"
@@ -880,6 +881,109 @@ private slots:
     QCOMPARE(bridge.offlineKind(), 0);
     QVERIFY(!bridge.inGame());
     QVERIFY(!bridge.aiThinking());
+  }
+
+  void serverHistoryDropdown() {
+    // 服务器地址下拉：按上次使用时间倒序、去重、最新即默认；
+    // 仅成功保存设置时同步缓存，启动/重连/刷新房间列表不改写缓存。
+    QFile::remove(iniPath_);
+    GameBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("game"), &bridge);
+    engine.load(QUrl(QStringLiteral("qrc:/ui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml 加载失败");
+    auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(win);
+    QVERIFY(QTest::qWaitForWindowExposed(win));
+    win->requestActivate();
+    QTest::qWait(150);
+
+    auto clickItem = [&](QQuickItem *item) {
+      QTest::mouseClick(
+          win, Qt::LeftButton, Qt::NoModifier,
+          item->mapToScene(QPointF(item->width() / 2, item->height() / 2))
+              .toPoint());
+      QTest::qWait(80);
+    };
+
+    auto *settingsBtn =
+        win->findChild<QQuickItem *>(QStringLiteral("settingsButton"));
+    auto *dlg = win->findChild<QQuickItem *>(QStringLiteral("settingsDialog"));
+    auto *serverInput =
+        win->findChild<QQuickItem *>(QStringLiteral("serverInput"));
+    auto *nameInput = win->findChild<QQuickItem *>(QStringLiteral("nameInput"));
+    auto *arrow = findByObjectName(win->contentItem(),
+                                   QStringLiteral("serverHistoryBtn"));
+    auto *popup = findByObjectName(win->contentItem(),
+                                   QStringLiteral("serverHistoryPopup"));
+    QVERIFY2(settingsBtn && dlg && serverInput && nameInput && arrow && popup,
+             "找不到设置弹窗 / 小三角 / 历史下拉列表");
+
+    QVERIFY(bridge.serverHistory().isEmpty());
+    clickItem(settingsBtn);
+    QVERIFY(dlg->isVisible());
+    QVERIFY(!popup->isVisible());
+    clickItem(arrow);
+    QVERIFY2(!popup->isVisible(), "无历史地址时不应展开下拉");
+
+    const QString a = QStringLiteral("127.0.0.1:9001");
+    const QString b = QStringLiteral("127.0.0.1:9002");
+    const QString c = QStringLiteral("127.0.0.1:9003");
+    auto saveAddr = [&](const QString &addr) {
+      QMetaObject::invokeMethod(dlg, "open", Q_ARG(QVariant, bridge.server()),
+                                Q_ARG(QVariant, QStringLiteral("alice")));
+      QTest::qWait(40);
+      QVERIFY(dlg->isVisible());
+      serverInput->setProperty("text", addr);
+      nameInput->setProperty("text", QStringLiteral("alice"));
+      QMetaObject::invokeMethod(dlg, "submit");
+      QTest::qWait(60);
+      QVERIFY(!dlg->isVisible());
+    };
+    saveAddr(a);
+    saveAddr(b);
+    saveAddr(c);
+    saveAddr(b); // 再次使用 b：置顶且去重
+    QCOMPARE(bridge.server(), b);
+    QCOMPARE(bridge.serverHistory(), QVariantList({b, c, a}));
+
+    // 重连 / 刷新房间列表不写入缓存
+    bridge.reconnect();
+    bridge.refreshRooms();
+    QTest::qWait(60);
+    QCOMPARE(bridge.serverHistory(), QVariantList({b, c, a}));
+    {
+      GameBridge reloaded;
+      QCOMPARE(reloaded.server(), b);
+      QCOMPARE(reloaded.serverHistory(), QVariantList({b, c, a}));
+    }
+
+    clickItem(settingsBtn);
+    QCOMPARE(serverInput->property("text").toString(), b);
+    clickItem(arrow);
+    QVERIFY2(popup->isVisible(), "点击小三角应展开历史列表");
+    QVERIFY(dlg->property("historyOpen").toBool());
+    shot(win, QStringLiteral("21_server_history.png"));
+
+    QList<QQuickItem *> items;
+    std::function<void(QQuickItem *)> collect = [&](QQuickItem *root) {
+      if (!root)
+        return;
+      if (root->objectName() == QStringLiteral("serverHistoryItem"))
+        items.append(root);
+      for (QQuickItem *child : root->childItems())
+        collect(child);
+    };
+    collect(win->contentItem());
+    QCOMPARE(items.size(), 3);
+    clickItem(items[1]); // 选第二项 c
+    QCOMPARE(serverInput->property("text").toString(), c);
+    QVERIFY(!popup->isVisible());
+    clickItem(arrow);
+    QVERIFY(popup->isVisible());
+    QTest::qWait(450); // 避开连续双击判定
+    clickItem(arrow);
+    QVERIFY(!popup->isVisible());
   }
 };
 

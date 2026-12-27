@@ -8,6 +8,7 @@ Item {
     signal closed
 
     function open(server, name) {
+        closeHistory();
         serverInput.text = server || "";
         nameInput.text = name || "";
         errorText = "";
@@ -18,6 +19,7 @@ Item {
         });
     }
     function close() {
+        closeHistory();
         visible = false;
         closed();
     }
@@ -28,11 +30,23 @@ Item {
             return;
         }
         errorText = "";
+        closeHistory();
         visible = false;
         closed();
     }
+    function openHistory() {
+        if (game.serverHistory.length > 0)
+            historyOpen = true;
+    }
+    function closeHistory() {
+        historyOpen = false;
+    }
+    function toggleHistory() {
+        historyOpen = !historyOpen && game.serverHistory.length > 0;
+    }
 
     property string errorText: ""
+    property bool historyOpen: false
 
     // 背景遮罩
     Rectangle {
@@ -74,6 +88,7 @@ Item {
         }
         MouseArea {
             anchors.fill: parent
+            onClicked: dlg.closeHistory()
         }  // 吞掉点击，避免点内容时关掉弹窗
 
         Column {
@@ -151,12 +166,13 @@ Item {
                 height: 7
             }
             Rectangle {
+                id: serverField
                 width: parent.width
                 height: 42
                 radius: 11
                 color: "#0b1220"
                 border.width: 1
-                border.color: serverInput.activeFocus ? "#b38f55" : "#2a3a52"
+                border.color: serverInput.activeFocus || dlg.historyOpen ? "#b38f55" : "#2a3a52"
                 Behavior on border.color {
                     ColorAnimation {
                         duration: 120
@@ -176,7 +192,7 @@ Item {
                     objectName: "serverInput"
                     anchors.fill: parent
                     anchors.leftMargin: 13
-                    anchors.rightMargin: 13
+                    anchors.rightMargin: 46
                     verticalAlignment: TextInput.AlignVCenter
                     color: "#e9eef7"
                     selectionColor: "#3b5a86"
@@ -186,8 +202,50 @@ Item {
                     clip: true
                     Keys.onReturnPressed: dlg.submit()
                     Keys.onEnterPressed: dlg.submit()
-                    Keys.onEscapePressed: dlg.close()
+                    Keys.onEscapePressed: dlg.historyOpen ? dlg.closeHistory() : dlg.close()
+                    Keys.onDownPressed: dlg.openHistory()
                     Keys.onTabPressed: nameInput.forceActiveFocus()
+                }
+                // 右侧下拉小三角
+                Item {
+                    id: historyArrow
+                    objectName: "serverHistoryBtn"
+                    width: 36
+                    height: parent.height
+                    anchors.right: parent.right
+                    anchors.rightMargin: 3
+                    HoverHandler {
+                        id: arrowHover
+                        onHoveredChanged: arrowCanvas.requestPaint()
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: dlg.toggleHistory()
+                    }
+                    Canvas {
+                        id: arrowCanvas
+                        anchors.centerIn: parent
+                        width: 12
+                        height: 8
+                        rotation: dlg.historyOpen ? 180 : 0
+                        Behavior on rotation {
+                            NumberAnimation {
+                                duration: 140
+                            }
+                        }
+                        onPaint: {
+                            var c = getContext("2d");
+                            c.reset();
+                            c.fillStyle = (arrowHover.hovered || dlg.historyOpen) ? "#e9eef7" : "#8b98ae";
+                            c.beginPath();
+                            c.moveTo(1, 2);
+                            c.lineTo(11, 2);
+                            c.lineTo(6, 7);
+                            c.closePath();
+                            c.fill();
+                        }
+                    }
                 }
             }
             Item {
@@ -195,7 +253,7 @@ Item {
                 height: 6
             }
             Text {
-                text: "修改后将立即重连，并刷新房间列表"
+                text: "修改后将立即重连、刷新房间列表并更新地址缓存"
                 color: "#74829a"
                 font.pixelSize: 12
             }
@@ -315,6 +373,69 @@ Item {
                 color: "#64748b"
                 font.pixelSize: 11
                 elide: Text.ElideMiddle
+            }
+        }
+
+        // 历史地址下拉：按上次使用时间倒序（最新在前，去重）
+        Rectangle {
+            id: historyPopup
+            objectName: "serverHistoryPopup"
+            visible: dlg.historyOpen && game.serverHistory.length > 0
+            z: 20
+            x: col.x + serverField.x
+            y: col.y + serverField.y + serverField.height + 6
+            width: serverField.width
+            height: Math.min(game.serverHistory.length * 38 + 8, 194)
+            radius: 11
+            color: "#0e1726"
+            border.width: 1
+            border.color: "#3a4a63"
+            clip: true
+            ListView {
+                anchors.fill: parent
+                anchors.margins: 4
+                model: game.serverHistory
+                clip: true
+                delegate: Item {
+                    objectName: "serverHistoryItem"
+                    width: parent.width
+                    height: 34
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 7
+                        color: itemHover.hovered ? "#243349" : (modelData === serverInput.text.trim() ? "#1b2a40" : "transparent")
+                    }
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - 60
+                        text: modelData
+                        color: "#e9eef7"
+                        font.pixelSize: 13
+                        elide: Text.ElideMiddle
+                    }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: modelData === game.server
+                        text: "默认"
+                        color: "#e2b46c"
+                        font.pixelSize: 11
+                    }
+                    HoverHandler {
+                        id: itemHover
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            serverInput.text = modelData;
+                            dlg.closeHistory();
+                        }
+                    }
+                }
             }
         }
     }

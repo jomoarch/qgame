@@ -21,9 +21,9 @@ rem ============================================================
 
 set "QT_PREFIX=C:\Qt\6.12.1\mingw_64"
 set "QT_MINGW_BIN=C:\Qt\Tools\mingw1510_64\bin"
-set "CMAKE_BIN=C:\msys64\ucrt64\bin\cmake.exe"
-set "CTEST_BIN=C:\msys64\ucrt64\bin\ctest.exe"
-set "NINJA_BIN=C:\msys64\ucrt64\bin\ninja.exe"
+set "CMAKE_BIN=C:\msys64\mingw64\bin\cmake.exe"
+set "CTEST_BIN=C:\msys64\mingw64\bin\ctest.exe"
+set "NINJA_BIN=C:\msys64\mingw64\bin\ninja.exe"
 set "SEVENZ=C:\Program Files\7-Zip\7z.exe"
 
 rem Strip the trailing backslash from %~dp0: a quoted "...\qgame\" would

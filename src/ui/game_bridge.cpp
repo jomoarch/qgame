@@ -1,6 +1,7 @@
 #include "ui/game_bridge.hpp"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QMetaObject>
@@ -10,6 +11,7 @@
 #include <QStandardPaths>
 #include <QThread>
 
+#include <algorithm>
 #include <utility>
 
 #include "common/json.hpp"
@@ -18,6 +20,9 @@
 namespace {
 
 QString qstr(const std::string &s) { return QString::fromStdString(s); }
+
+// 服务器地址历史最多保留条数（按上次使用时间倒序，去重）
+constexpr int kMaxServerHistory = 20;
 
 // 设置文件位置：默认放 exe 同目录的 qgame_settings.ini（便携）；
 // 如果程序在临时目录里运行（7z 自解压单文件会解到 %TEMP%\7zS...，退出后删除），
@@ -117,6 +122,14 @@ void GameBridge::loadSettings() {
   QSettings st(settingsPath_, QSettings::IniFormat);
   server_ = st.value(QStringLiteral("server")).toString().trimmed();
   name_ = st.value(QStringLiteral("name")).toString().trimmed();
+  loadServerHistory(st);
+  // 最新使用过的地址即默认服务器；老配置文件没有历史时，把当前地址作为唯一一条
+  if (!serverEntries_.empty())
+    server_ = serverEntries_.front().address;
+  else if (!server_.isEmpty())
+    serverEntries_.push_back({server_, 0});
+  rebuildServerHistory();
+
   bool dirtyName = false;
   if (name_.isEmpty()) {
     // 首次运行给一个默认名字，服务器地址留空由用户在设置里手动填写
@@ -135,10 +148,81 @@ void GameBridge::loadSettings() {
   st.sync();
 }
 
+void GameBridge::loadServerHistory(QSettings &st) {
+  serverEntries_.clear();
+  const int size = st.beginReadArray(QStringLiteral("serverHistory"));
+  for (int i = 0; i < size; ++i) {
+    st.setArrayIndex(i);
+    const QString address =
+        st.value(QStringLiteral("address")).toString().trimmed();
+    const qint64 lastUsed = st.value(QStringLiteral("lastUsed")).toLongLong();
+    if (address.isEmpty())
+      continue;
+    auto it = std::find_if(
+        serverEntries_.begin(), serverEntries_.end(),
+        [&](const ServerEntry &e) { return e.address == address; });
+    if (it != serverEntries_.end()) {
+      if (lastUsed > it->lastUsed)
+        it->lastUsed = lastUsed;
+    } else {
+      serverEntries_.push_back({address, lastUsed});
+    }
+  }
+  st.endArray();
+  std::sort(serverEntries_.begin(), serverEntries_.end(),
+            [](const ServerEntry &a, const ServerEntry &b) {
+              if (a.lastUsed != b.lastUsed)
+                return a.lastUsed > b.lastUsed;
+              return a.address < b.address;
+            });
+  if (static_cast<int>(serverEntries_.size()) > kMaxServerHistory)
+    serverEntries_.resize(kMaxServerHistory);
+}
+
+void GameBridge::saveServerHistory(QSettings &st) {
+  st.beginWriteArray(QStringLiteral("serverHistory"));
+  for (int i = 0; i < static_cast<int>(serverEntries_.size()); ++i) {
+    st.setArrayIndex(i);
+    st.setValue(QStringLiteral("address"), serverEntries_[i].address);
+    st.setValue(QStringLiteral("lastUsed"), serverEntries_[i].lastUsed);
+  }
+  st.endArray();
+}
+
+void GameBridge::touchServerHistory(const QString &address) {
+  qint64 now = QDateTime::currentMSecsSinceEpoch();
+  for (const ServerEntry &e : serverEntries_)
+    now = std::max(now, e.lastUsed + 1);
+  auto it =
+      std::find_if(serverEntries_.begin(), serverEntries_.end(),
+                   [&](const ServerEntry &e) { return e.address == address; });
+  if (it != serverEntries_.end())
+    it->lastUsed = now;
+  else
+    serverEntries_.push_back({address, now});
+  std::sort(serverEntries_.begin(), serverEntries_.end(),
+            [](const ServerEntry &a, const ServerEntry &b) {
+              if (a.lastUsed != b.lastUsed)
+                return a.lastUsed > b.lastUsed;
+              return a.address < b.address;
+            });
+  if (static_cast<int>(serverEntries_.size()) > kMaxServerHistory)
+    serverEntries_.resize(kMaxServerHistory);
+  rebuildServerHistory();
+  emit serverHistoryChanged();
+}
+
+void GameBridge::rebuildServerHistory() {
+  serverHistory_.clear();
+  for (const ServerEntry &e : serverEntries_)
+    serverHistory_.append(e.address);
+}
+
 void GameBridge::saveSettings() {
   QSettings st(settingsPath_, QSettings::IniFormat);
   st.setValue(QStringLiteral("server"), server_);
   st.setValue(QStringLiteral("name"), name_);
+  saveServerHistory(st);
   st.sync();
 }
 
@@ -163,6 +247,8 @@ QString GameBridge::applySettings(const QString &serverRaw,
   const bool nmChanged = name != name_;
   server_ = server;
   name_ = name;
+  // 仅在成功修改/刷新设置时同步缓存：更新该地址的上次使用时间并置顶、去重
+  touchServerHistory(server);
   saveSettings();
   if (nmChanged)
     emit myNameChanged();

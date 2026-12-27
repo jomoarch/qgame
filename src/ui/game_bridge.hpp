@@ -9,6 +9,8 @@
 //   * 设置（服务器地址 + 自己的名称）保存在 exe 同目录 qgame_settings.ini；
 //     改名称立即生效（已连接时发
 //     rename，不重连），改服务器地址立即重连并刷新房间列表。
+//     服务器地址历史按上次使用时间倒序缓存（去重，最新即默认地址），
+//     仅在成功保存/刷新设置时更新，启动连接或重连不写入。
 //   * board
 //   属性是给界面用的只读视图：快照字段（turn/status/winner/pawns/wallsLeft/walls）
 //     + 当前操作座位全部合法移动落点 legal（仅在 canAct 时非空）+ 每个墙的归属
@@ -23,11 +25,14 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+class QSettings;
+
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "client/game_session.hpp"
 #include "game/quoridor.hpp"
@@ -40,6 +45,8 @@ class GameBridge : public QObject {
   Q_OBJECT
   Q_PROPERTY(QString myName READ myName NOTIFY myNameChanged)
   Q_PROPERTY(QString server READ server NOTIFY serverChanged)
+  Q_PROPERTY(QVariantList serverHistory READ serverHistory NOTIFY
+                 serverHistoryChanged) // 最近使用的服务器地址（最新在前，去重）
   Q_PROPERTY(bool hasServer READ hasServer NOTIFY serverChanged)
   Q_PROPERTY(bool connected READ connected NOTIFY connectionChanged)
   Q_PROPERTY(bool connecting READ connecting NOTIFY connectionChanged)
@@ -73,6 +80,7 @@ public:
 
   QString myName() const { return name_; }
   QString server() const { return server_; }
+  QVariantList serverHistory() const { return serverHistory_; }
   bool hasServer() const { return !server_.isEmpty(); }
   bool connected() const { return connected_; }
   bool connecting() const { return connecting_; }
@@ -125,6 +133,7 @@ public:
 signals:
   void myNameChanged();
   void serverChanged();
+  void serverHistoryChanged();
   void offlineKindChanged();
   void aiThinkingChanged();
   void connectionChanged();
@@ -142,6 +151,10 @@ private:
 
   void loadSettings();
   void saveSettings();
+  void loadServerHistory(QSettings &st);
+  void saveServerHistory(QSettings &st);
+  void touchServerHistory(const QString &address);
+  void rebuildServerHistory();
   void connectToServer();
 
   void handleConnected();
@@ -169,9 +182,15 @@ private:
   int humanSeat_ = -1;
   bool aiBusy_ = false;
 
+  struct ServerEntry {
+    QString address;
+    qint64 lastUsed = 0;
+  };
   QString settingsPath_;
   QString server_;
   QString name_;
+  std::vector<ServerEntry> serverEntries_;
+  QVariantList serverHistory_;
   bool connected_ = false;
   bool connecting_ = false;
   QVariantList rooms_;
