@@ -128,8 +128,8 @@ if errorlevel 1 goto fail
 rem ---- 4) deploy (full folder) ----
 if not "%DO_DEPLOY%"=="1" (
   echo.
-  echo [4/5] deploy skipped (nodeploy)
-  echo [5/5] SFX packaging skipped (nodeploy)
+  echo [4/5] deploy skipped, nodeploy mode
+  echo [5/5] SFX packaging skipped, nodeploy mode
   goto done
 )
 

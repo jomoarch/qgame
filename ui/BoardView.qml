@@ -11,7 +11,9 @@ import QtQuick
 //         第二段按回原位视为撤回操作；越界 / 被墙挡住的落点按非法处理（红字提示）。
 //   * 放板子状态：鼠标在棋盘内时寻找最近十字点，预览绿色可行 / 红色不可行
 //         （可行性与原因由 game.checkWall 调内核 can_place_wall 给出）。
-//   * 平滑动画：普通走子一段；经对方中转先到对方格再到落点，两段；新放的墙弹入。
+//         预览板子固定为横条围绕十字点中心，移动鼠标时滑到新十字点，按 T 时旋转 90°。
+//   * 平滑动画：普通走子一段；经对方中转先到对方格再到落点，两段；新放的墙弹入；
+//     预览板子滑动 / 转向（出现时淡入缩放，不滑动）。
 Item {
     id: bv
 
@@ -45,6 +47,13 @@ Item {
     }
     function cellCenterY(gy) {
         return cellY(gy) + cell / 2;
+    }
+    // 十字点中心（横墙 / 竖墙都绕这个点居中；竖墙 = 横墙绕中心旋转 90°）
+    function crossCenterX(wx) {
+        return cellX(wx) + cell + gap / 2;
+    }
+    function crossCenterY(wy) {
+        return cellY(wy) + cell + gap / 2;
     }
     function wallRect(x, y, dir) {
         var wx = cellX(x), wy = cellY(y);
@@ -88,6 +97,9 @@ Item {
     property int previewY: 0
     property bool previewOk: false
     property string previewWhy: ""
+    // 预览板子的滑动 / 旋转动画开关：刚出现时先关掉（直接定位到落点，
+    // 由透明度与缩放动画出场），之后鼠标移到其它十字点 / 按 T 时才启用平滑过渡。
+    property bool ghostAnimate: false
 
     property string flashText: ""
     property int flashKind: 2
@@ -206,6 +218,7 @@ Item {
 
     // 鼠标悬停 / 板子预览刷新
     function refreshHover() {
+        var wasPreview = previewActive; // 刷新前预览是否已显示（决定滑动动画）
         hoverCellX = -1;
         hoverCellY = -1;
         hoverOk = false;
@@ -217,10 +230,13 @@ Item {
         if (!interactive || !mouseInside || !board)
             return;
 
+        var mx = mouseX;
+        var my = mouseY;
+
         if (mode === 0) {
             if (!canAct)
                 return;
-            var c = cellAt(mouseX, mouseY);
+            var c = cellAt(mx, my);
             if (!c)
                 return;
             hoverCellX = c.x;
@@ -230,14 +246,25 @@ Item {
                 hoverWhy = cellWhy(c.x, c.y);
         } else {
             // 放板子：只有鼠标位于棋盘内才显示板子，寻找最近十字点
-            if (mouseX < pad || mouseX > sideLen - pad || mouseY < pad || mouseY > sideLen - pad)
+            if (mx < pad || mx > sideLen - pad || my < pad || my > sideLen - pad)
                 return;
+            var nx = nearestCross(mx);
+            var ny = nearestCross(my);
+            // 已经在预览中 → 动画滑到新十字点；刚出现 → 直接定位后淡入缩放
+            ghostAnimate = wasPreview;
             previewActive = true;
-            previewX = nearestCross(mouseX);
-            previewY = nearestCross(mouseY);
+            previewX = nx;
+            previewY = ny;
             var r = game.checkWall(previewX, previewY, wallDir);
             previewOk = r.ok === true;
             previewWhy = previewOk ? "" : (r.why && r.why.length > 0 ? r.why : "不能放在这里");
+            if (!wasPreview) {
+                // 本帧定位完成后，再允许后续移动 / 转向走平滑动画
+                Qt.callLater(function () {
+                    if (bv.previewActive)
+                        bv.ghostAnimate = true;
+                });
+            }
         }
     }
 
@@ -865,19 +892,64 @@ Item {
     }
 
     // 6) 板子预览（绿色可行 / 红色不可行）
+    //    始终用"横条"尺寸放到十字点中心，竖向 = rotation 90°：
+    //    移动鼠标只需滑动 x/y，按 T 只需旋转 rotation，两者都能平滑动画。
     Rectangle {
         id: ghost
-        visible: bv.previewActive
-        readonly property var rc: bv.wallRect(bv.previewX, bv.previewY, bv.wallDir)
-        x: rc.x
-        y: rc.y
-        width: rc.w
-        height: rc.h
+        objectName: "previewGhost"
+        readonly property real len: 2 * bv.cell + bv.gap
+        width: len
+        height: bv.wt
         radius: bv.wt / 2
+        x: bv.crossCenterX(bv.previewX) - width / 2
+        y: bv.crossCenterY(bv.previewY) - height / 2
+        rotation: bv.wallDir === 1 ? 90 : 0
+        transformOrigin: Item.Center
+        opacity: bv.previewActive ? 1 : 0
+        visible: opacity > 0.01
+        scale: bv.previewActive ? 1 : 0.85
         color: bv.previewOk ? Qt.rgba(0.11, 0.73, 0.45, 0.55) : Qt.rgba(0.96, 0.25, 0.37, 0.50)
         border.width: 1.4
         border.color: bv.previewOk ? Qt.rgba(0.52, 0.93, 0.78, 0.95) : Qt.rgba(1.0, 0.67, 0.73, 0.95)
         z: 4
+
+        // 滑动到新十字点
+        Behavior on x {
+            enabled: bv.ghostAnimate
+            NumberAnimation {
+                duration: 130
+                easing.type: Easing.OutCubic
+            }
+        }
+        Behavior on y {
+            enabled: bv.ghostAnimate
+            NumberAnimation {
+                duration: 130
+                easing.type: Easing.OutCubic
+            }
+        }
+        // 按 T 切横竖：绕中心旋转 90°（0 ↔ 90）
+        Behavior on rotation {
+            enabled: bv.ghostAnimate
+            NumberAnimation {
+                duration: 180
+                easing.type: Easing.OutCubic
+            }
+        }
+        // 出现淡入、移出棋盘淡出，并带一点放大回弹
+        Behavior on opacity {
+            NumberAnimation {
+                duration: 120
+                easing.type: Easing.OutQuad
+            }
+        }
+        Behavior on scale {
+            NumberAnimation {
+                duration: 170
+                easing.type: Easing.OutBack
+                easing.overshoot: 1.15
+            }
+        }
     }
 
     // 7) 棋子（平滑动画：x/y 绑定到 p?x/p?y，由 Behavior 产生过渡）

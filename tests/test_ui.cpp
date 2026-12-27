@@ -230,6 +230,9 @@ private slots:
 
     auto *bv = win->findChild<QQuickItem *>(QStringLiteral("boardView"));
     QVERIFY2(bv, "找不到 boardView");
+    auto *ghost = bv->findChild<QQuickItem *>(QStringLiteral("previewGhost"));
+    QVERIFY2(ghost, "找不到预览板子 previewGhost");
+    const Geom geo(bv);
     bv->forceActiveFocus();
     QTest::qWait(60);
     qInfo() << "window active:" << win->isActive()
@@ -333,7 +336,6 @@ private slots:
     pressKey(win, bv, Qt::Key_T);
     QCOMPARE(bv->property("wallDir").toInt(), 0);
 
-    const Geom geo(bv);
     // 最近十字点 (0,0)，横向 -> 可行（绿色）
     moveTo(win, bv, geo.cross(0, 0));
     QVERIFY2(bv->property("previewActive").toBool(),
@@ -345,6 +347,41 @@ private slots:
     QCOMPARE(bv->property("hintKind").toInt(), 1);
     QCOMPARE(bv->property("hint").toString(), QStringLiteral("点击放置横墙"));
     shot(win, QStringLiteral("06_wall_preview_green.png"));
+
+    // 预览板子几何：固定横条尺寸并绕十字点中心；出现后滑到 (0,0) 中心并淡入完成
+    const double gcx =
+        geo.pad + geo.cell + geo.gap / 2.0; // 十字点 (0,0) 中心 x/y
+    QCOMPARE(qRound(ghost->width()), qRound(2 * geo.cell + geo.gap));
+    QCOMPARE(qRound(ghost->height()), qRound(geo.wt));
+    QVERIFY2(waitFor([&] {
+               return qAbs(ghost->x() - (gcx - ghost->width() / 2.0)) < 0.6 &&
+                      qAbs(ghost->y() - (gcx - ghost->height() / 2.0)) < 0.6 &&
+                      qAbs(ghost->opacity() - 1.0) < 0.02;
+             }),
+             "预览板子未停在 (0,0) 十字点中心");
+    QCOMPARE(qRound(ghost->rotation()), 0);
+
+    // 预览转向动画：按 T 绕中心旋转 90° 变成竖向，中心和位置不变；再按 T
+    // 转回横向
+    pressKey(win, bv, Qt::Key_T);
+    QCOMPARE(bv->property("wallDir").toInt(), 1);
+    bool sawMidRotation = false;
+    QVERIFY2(waitFor([&] {
+               const qreal r = ghost->rotation();
+               if (r > 1.0 && r < 89.0)
+                 sawMidRotation = true; // 采样到中间角度：平滑旋转而非瞬间跳变
+               return qRound(r) == 90;
+             }),
+             "预览板子未旋转到 90°");
+    QVERIFY2(sawMidRotation, "预览板子转向应有中间帧（应为平滑动画）");
+    QVERIFY2(qAbs(ghost->x() - (gcx - ghost->width() / 2.0)) < 0.6 &&
+                 qAbs(ghost->y() - (gcx - ghost->height() / 2.0)) < 0.6,
+             "转向时预览板子中心应保持不动");
+    shot(win, QStringLiteral("06b_wall_preview_vertical.png"));
+    pressKey(win, bv, Qt::Key_T);
+    QCOMPARE(bv->property("wallDir").toInt(), 0);
+    QVERIFY2(waitFor([&] { return qRound(ghost->rotation()) == 0; }),
+             "预览板子未转回 0°");
 
     // 点击放置：蓝墙出现在 (0,0,0)，归属座位 0
     QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
