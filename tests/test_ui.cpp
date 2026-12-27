@@ -5,7 +5,9 @@
 //     跳跃按标准规则：直跳畅通时只能直跳，被墙或边界挡住时才可斜跳；
 //   * 空格切换移动/放板子、T
 //   切换横竖、鼠标最近十字点预览（绿=可行/红=不可行）与放置；
-//   * 蓝/橙墙归属、认输、重开重置（模式/朝向/棋盘），并输出各阶段截图（build-ui/shots）。
+//   * 蓝/橙墙归属、认输、重开重置（模式/朝向/棋盘）；
+//   * 离线双人：顶栏入口、随机先手、同键位轮流走子、颜色/高亮跟随回合、离线放墙与退出；
+//   * 并输出各阶段截图（build-ui/shots）。
 #include <QtTest>
 #include <QDir>
 #include <QElapsedTimer>
@@ -658,6 +660,118 @@ private slots:
     shot(win, QStringLiteral("18_default_room.png"));
     bridge.leaveRoom();
     QVERIFY2(waitFor([&] { return !bridge.inRoom(); }), "离开默认房间超时");
+  }
+
+  void offlineTwoPlayer() {
+    // 不依赖服务器：点顶栏「离线对战」->「双人同屏」，验证随机先手、
+    // 同键位轮流走子、颜色/高亮随回合切换、放墙预览与归属、重开、退出离线。
+    QFile::remove(iniPath_); // 避免 fullFlow 保存的服务器地址自动连接
+    GameBridge bridge;
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("game"), &bridge);
+    engine.load(QUrl(QStringLiteral("qrc:/ui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml 加载失败");
+    auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(win);
+    QVERIFY(QTest::qWaitForWindowExposed(win));
+    win->requestActivate();
+    const bool active = QTest::qWaitForWindowActive(win, 3000);
+    qInfo() << "offline window active:" << active;
+    QTest::qWait(150);
+
+    QCOMPARE(bridge.offlineKind(), 0);
+    QVERIFY(!bridge.inGame());
+
+    auto clickItem = [&](QQuickItem *item) {
+      QTest::mouseClick(
+          win, Qt::LeftButton, Qt::NoModifier,
+          item->mapToScene(QPointF(item->width() / 2, item->height() / 2))
+              .toPoint());
+      QTest::qWait(80);
+    };
+    auto *offBtn =
+        win->findChild<QQuickItem *>(QStringLiteral("offlineButton"));
+    auto *menu = win->findChild<QQuickItem *>(QStringLiteral("offlineMenu"));
+    QVERIFY2(offBtn && menu, "找不到离线按钮/菜单");
+    clickItem(offBtn);
+    QVERIFY2(menu->isVisible(), "点击离线按钮应展开菜单");
+    auto *twoBtn = findByObjectName(win->contentItem(),
+                                    QStringLiteral("offlineTwoPlayerBtn"));
+    auto *aiBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("offlineAiBtn"));
+    QVERIFY2(twoBtn && aiBtn && !aiBtn->property("usable").toBool(),
+             "双人同屏入口 / 人机占位应存在");
+    clickItem(twoBtn);
+    QVERIFY2(!menu->isVisible(), "选择玩法后菜单应关闭");
+    QCOMPARE(bridge.offlineKind(), 1);
+    QVERIFY(bridge.inGame());
+    QVERIFY(bridge.started());
+    QCOMPARE(bridge.seat0Name(), QStringLiteral("蓝方"));
+    QCOMPARE(bridge.seat1Name(), QStringLiteral("橙方"));
+    QVERIFY(bridge.canAct());
+    auto *bv = win->findChild<QQuickItem *>(QStringLiteral("boardView"));
+    QVERIFY(bv);
+    QVERIFY2(!bv->property("hint").toString().isEmpty(),
+             "离线模式应显示操作提示条");
+
+    // 随机先手：采样 40 次重开，应同时出现座位 0 与座位 1 先手
+    bool saw0 = false, saw1 = false;
+    for (int i = 0; i < 40; ++i) {
+      const int t = bridge.board().value(QStringLiteral("turn")).toInt();
+      saw0 |= (t == 0);
+      saw1 |= (t == 1);
+      QVERIFY(bridge.restart());
+      QCOMPARE(pawnAt(bridge, 0), QPoint(4, 0));
+      QCOMPARE(pawnAt(bridge, 1), QPoint(4, 8));
+      QVERIFY(wallsOf(bridge).isEmpty());
+      QVERIFY(bridge.canAct());
+    }
+    QVERIFY2(saw0 && saw1, "离线先手应随机（40 次采样未见两种先手）");
+
+    // 同键位轮流：两方都按 D（向右），棋子与颜色/高亮随当前回合切换
+    const int first = bridge.board().value(QStringLiteral("turn")).toInt();
+    QCOMPARE(bridge.activeSeat(), first);
+    QCOMPARE(bv->property("mySeat").toInt(), first);
+    pressKey(win, bv, Qt::Key_D);
+    QCOMPARE(bridge.board().value(QStringLiteral("turn")).toInt(), 1 - first);
+    QCOMPARE(bridge.activeSeat(), 1 - first);
+    QCOMPARE(bv->property("mySeat").toInt(), 1 - first);
+    QCOMPARE(pawnAt(bridge, first), QPoint(5, first == 0 ? 0 : 8));
+    QVERIFY(bridge.canAct());
+    pressKey(win, bv, Qt::Key_D);
+    QCOMPARE(bridge.board().value(QStringLiteral("turn")).toInt(), first);
+    QCOMPARE(bridge.activeSeat(), first);
+    QCOMPARE(pawnAt(bridge, 1 - first), QPoint(5, 1 - first == 0 ? 0 : 8));
+    QVERIFY(bridge.canAct());
+
+    // 放墙预览与归属：空格切放板子，鼠标移到中心十字点，绿预览后点击
+    pressKey(win, bv, Qt::Key_Space);
+    QCOMPARE(bv->property("mode").toInt(), 1);
+    const Geom geom(bv);
+    moveTo(win, bv, geom.cross(4, 4));
+    QVERIFY2(bv->property("previewOk").toBool(), "离线放墙预览应可行");
+    const int wallOwner = bridge.board().value(QStringLiteral("turn")).toInt();
+    clickAt(win, bv, geom.cross(4, 4));
+    QCOMPARE(wallsOf(bridge).size(), 1);
+    QCOMPARE(wallsOf(bridge).first().toList().value(3).toInt(), wallOwner);
+    QCOMPARE(bridge.board().value(QStringLiteral("turn")).toInt(),
+             1 - wallOwner);
+    QVERIFY(bridge.canAct());
+    moveTo(win, bv, QPointF(-10, -10)); // 移出棋盘，让墙按蓝/橙归属显示
+    QVERIFY2(!bv->property("previewActive").toBool(),
+             "鼠标移出棋盘后预览应消失");
+    shot(win, QStringLiteral("19_offline_two_player.png"));
+
+    // 退出离线：回大厅
+    auto *exitBtn =
+        findByObjectName(win->contentItem(), QStringLiteral("offlineExitBtn"));
+    clickItem(offBtn);
+    QVERIFY(menu->isVisible());
+    QVERIFY2(exitBtn && exitBtn->isVisible(), "离线菜单应显示退出入口");
+    clickItem(exitBtn);
+    QCOMPARE(bridge.offlineKind(), 0);
+    QVERIFY(!bridge.inGame());
+    QVERIFY(!bridge.started());
   }
 };
 

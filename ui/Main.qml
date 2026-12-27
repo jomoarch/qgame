@@ -1,7 +1,7 @@
 import QtQuick
 
-// 主窗口：左上角显示自己的名称与连接状态，右上角是设置按钮（服务器地址 / 我的名称）。
-// 未加入房间时显示大厅（房间列表），加入后显示对局界面。
+// 主窗口：左上角显示自己的名称与连接状态，右上角是离线对战切换按钮与设置按钮。
+// 未进入对局时显示大厅（房间列表），加入房间或进入离线模式后显示对局界面。
 Window {
     id: win
     width: 1240
@@ -12,7 +12,7 @@ Window {
     maximumWidth: 3840
     maximumHeight: 2160
     visible: true
-    title: "墙棋 Quoridor · 局域网对战"
+    title: game.offlineKind !== 0 ? "墙棋 Quoridor · 离线对战" : "墙棋 Quoridor · 局域网对战"
     color: "#0a0f17"
 
     // 背景
@@ -108,7 +108,7 @@ Window {
                         height: 7
                         radius: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        color: game.connected ? "#34d399" : game.connecting ? "#f2b45c" : "#64748b"
+                        color: game.offlineKind !== 0 ? "#a78bfa" : game.connected ? "#34d399" : game.connecting ? "#f2b45c" : "#64748b"
                         NumberAnimation on opacity {
                             running: game.connecting
                             loops: Animation.Infinite
@@ -122,10 +122,50 @@ Window {
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: game.connected ? ("已连接 · " + game.server) : game.connecting ? ("正在连接 " + game.server + "…") : (game.hasServer ? ("未连接 · " + game.server) : "尚未设置服务器")
+                        text: game.offlineKind !== 0 ? (game.roomName.length > 0 ? game.roomName : "离线模式") : game.connected ? ("已连接 · " + game.server) : game.connecting ? ("正在连接 " + game.server + "…") : (game.hasServer ? ("未连接 · " + game.server) : "尚未设置服务器")
                         color: "#8b98ae"
                         font.pixelSize: 12
                     }
+                }
+            }
+
+            // 离线对战切换按钮（设置按钮左侧）
+            Rectangle {
+                id: offlineBtn
+                objectName: "offlineButton"
+                anchors.right: settingsBtn.left
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                width: offlineLabel.implicitWidth + 30
+                height: 42
+                radius: 13
+                z: 121
+                color: offlineMenu.visible || game.offlineKind !== 0 ? "#263349" : (offHover.hovered ? "#1f2c42" : "#131c2c")
+                border.width: 1
+                border.color: offlineMenu.visible || game.offlineKind !== 0 ? Qt.rgba(0.654, 0.545, 0.980, 0.45) : Qt.rgba(1, 1, 1, 0.085)
+                Behavior on color {
+                    ColorAnimation {
+                        duration: 120
+                    }
+                }
+
+                HoverHandler {
+                    id: offHover
+                }
+
+                Text {
+                    id: offlineLabel
+                    anchors.centerIn: parent
+                    text: game.offlineKind !== 0 ? "离线 · 双人" : "离线对战"
+                    color: game.offlineKind !== 0 ? "#ddd6fe" : "#d7dfeb"
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: offlineMenu.visible = !offlineMenu.visible
                 }
             }
 
@@ -204,16 +244,67 @@ Window {
             LobbyView {
                 id: lobbyView
                 anchors.fill: parent
-                visible: !game.inRoom
+                visible: !game.inGame
                 onCreateRoomRequested: createRoomDlg.open()
             }
 
             GameView {
                 id: gameView
                 anchors.fill: parent
-                visible: game.inRoom
+                visible: game.inGame
                 onVisibleChanged: if (visible)
                     Qt.callLater(gameView.activateFocus)
+            }
+        }
+
+        // ---------------- 离线模式菜单 ----------------
+        Rectangle {
+            id: offlineMenu
+            objectName: "offlineMenu"
+            z: 120
+            visible: false
+            x: offlineBtn.x + offlineBtn.width - width
+            y: offlineBtn.y + offlineBtn.height + 8
+            width: 224
+            height: game.offlineKind !== 0 ? 144 : 100
+            radius: 14
+            color: "#131d2e"
+            border.width: 1
+            border.color: "#2c3b54"
+
+            Column {
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 4
+
+                UiButton {
+                    objectName: "offlineTwoPlayerBtn"
+                    width: parent.width
+                    text: "双人同屏"
+                    kind: "chipOn"
+                    onClicked: {
+                        offlineMenu.visible = false;
+                        game.startOffline(1);
+                    }
+                }
+                UiButton {
+                    objectName: "offlineAiBtn"
+                    width: parent.width
+                    text: "人机对战（待接入）"
+                    kind: "chipOff"
+                    usable: false
+                }
+                UiButton {
+                    objectName: "offlineExitBtn"
+                    visible: game.offlineKind !== 0
+                    width: parent.width
+                    text: "退出离线 · 返回大厅"
+                    kind: "chipOff"
+                    onClicked: {
+                        offlineMenu.visible = false;
+                        game.exitOffline();
+                    }
+                }
             }
         }
 
@@ -223,7 +314,7 @@ Window {
             anchors.fill: parent
             z: 110
             onClosed: {
-                if (game.inRoom)
+                if (game.inGame)
                     gameView.activateFocus();
             }
         }
@@ -234,7 +325,7 @@ Window {
             anchors.fill: parent
             z: 100
             onClosed: {
-                if (game.inRoom)
+                if (game.inGame)
                     gameView.activateFocus();
             }
         }

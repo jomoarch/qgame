@@ -166,7 +166,7 @@ QString GameBridge::applySettings(const QString &serverRaw,
   if (srvChanged)
     emit serverChanged();
 
-  if (srvChanged) {
+  if (srvChanged && offlineKind_ == 0) {
     // 换了服务器：清掉旧房间/列表状态，立即重连（会话会静默取消旧连接）
     connected_ = false;
     emit connectionChanged();
@@ -176,7 +176,7 @@ QString GameBridge::applySettings(const QString &serverRaw,
     emit toast(QStringLiteral("已保存，正在连接 ") + server);
     connectToServer();
   } else {
-    if (nmChanged && connected_)
+    if (nmChanged && connected_ && offlineKind_ == 0)
       session_.rename(name_.toStdString());
     emit toast(nmChanged ? QStringLiteral("名称已更新")
                          : QStringLiteral("设置已保存"));
@@ -215,6 +215,8 @@ void GameBridge::reconnect() {
 // 会话回调（已切到 UI 线程）
 
 void GameBridge::handleConnected() {
+  if (offlineKind_ != 0)
+    return;
   connected_ = true;
   connecting_ = false;
   emit connectionChanged();
@@ -223,6 +225,8 @@ void GameBridge::handleConnected() {
 }
 
 void GameBridge::handleDisconnected(const std::string &reason) {
+  if (offlineKind_ != 0)
+    return;
   connected_ = false;
   connecting_ = false;
   emit connectionChanged();
@@ -235,6 +239,8 @@ void GameBridge::handleDisconnected(const std::string &reason) {
 }
 
 void GameBridge::handleRooms(const std::string &text) {
+  if (offlineKind_ != 0)
+    return;
   json::Value v;
   if (!json::Value::parse(text, v) || !v.is_object())
     return;
@@ -266,6 +272,8 @@ void GameBridge::handleRooms(const std::string &text) {
 }
 
 void GameBridge::handleRoom(const std::string &text) {
+  if (offlineKind_ != 0)
+    return;
   if (text.empty()) {
     // 离开房间 / 房间被解散
     inRoom_ = false;
@@ -315,6 +323,8 @@ void GameBridge::handleRoom(const std::string &text) {
 }
 
 void GameBridge::handleGameStart() {
+  if (offlineKind_ != 0)
+    return;
   started_ = session_.game_started();
   roomPlaying_ = true;
   lastMoveText_.clear();
@@ -325,6 +335,8 @@ void GameBridge::handleGameStart() {
 }
 
 void GameBridge::handleSnapshot(const std::string & /*snapshotJson*/) {
+  if (offlineKind_ != 0)
+    return;
   // 观战者载入了服务器转发来的快照（GameSession 已写入本地内核）。
   // 快照本身不携带"是否已开局"，观战者按房间状态里的 playing
   // 判断（房间消息先于快照到达）。
@@ -337,6 +349,8 @@ void GameBridge::handleSnapshot(const std::string & /*snapshotJson*/) {
 }
 
 void GameBridge::handleAction(int seat, const std::string &actionJson) {
+  if (offlineKind_ != 0)
+    return;
   json::Value a;
   if (json::Value::parse(actionJson, a) && a.is_object()) {
     const std::string t = a.at("t").as_string();
@@ -393,15 +407,68 @@ void GameBridge::clearRoomState() {
   refreshBoard();
 }
 
+int GameBridge::activeSeat() const {
+  return offlineKind_ == 1 ? boardCopy_.turn() : mySeat_;
+}
+
+// ---------------------------------------------------------------- 离线模式
+
+void GameBridge::startOffline(int kind) {
+  if (kind != 1) {
+    emit toast(QStringLiteral("人机模式尚未接入，请先体验双人同屏"));
+    return;
+  }
+  if (inRoom_)
+    session_.leave_room();
+
+  offlineKind_ = 1;
+  inRoom_ = false;
+  roomRole_ = 1; // 复用玩家视角：允许操作棋盘，但双人模式不显示"你"标签
+  mySeat_ = -1;  // 无固定的"我方座位"，由 activeSeat 跟随当前回合
+  roomPlaying_ = true;
+  started_ = true;
+  roomName_ = QStringLiteral("离线 · 双人同屏");
+  seat0Name_ = QStringLiteral("蓝方");
+  seat1Name_ = QStringLiteral("橙方");
+  observers_.clear();
+
+  boardCopy_.reset();
+  const int first = QRandomGenerator::global()->bounded(2);
+  boardCopy_.set_turn(first);
+  lastMoveText_.clear();
+  emit lastMoveChanged();
+  emit offlineKindChanged();
+  emit roomChanged();
+  refreshBoard();
+  emit gameReset();
+  emit toast(first == 0 ? QStringLiteral("本局蓝方先手")
+                        : QStringLiteral("本局橙方先手"));
+}
+
+void GameBridge::exitOffline() {
+  if (offlineKind_ == 0)
+    return;
+  offlineKind_ = 0;
+  boardCopy_.reset();
+  clearRoomState();
+  emit offlineKindChanged();
+}
+
 // ---------------------------------------------------------------- 棋盘视图
 
 void GameBridge::refreshBoard() {
   QVariantMap m;
-  const std::string text = session_.snapshot_json();
   json::Value snap;
-  bool loaded = json::Value::parse(text, snap) && snap.is_object();
-  if (loaded)
-    loaded = boardCopy_.load_snapshot(snap, nullptr);
+  bool loaded = false;
+  if (offlineKind_ != 0) {
+    snap = boardCopy_.snapshot();
+    loaded = snap.is_object();
+  } else {
+    const std::string text = session_.snapshot_json();
+    loaded = json::Value::parse(text, snap) && snap.is_object();
+    if (loaded)
+      loaded = boardCopy_.load_snapshot(snap, nullptr);
+  }
   if (!loaded) {
     boardCopy_.reset();
     snap = boardCopy_.snapshot();
@@ -438,13 +505,14 @@ void GameBridge::refreshBoard() {
   }
   m[QStringLiteral("walls")] = walls;
 
-  const client::Role role = session_.role();
-  const int seat = session_.seat();
-  const bool isStarted = session_.game_started();
   const int turn = static_cast<int>(snap.at("turn").as_int(0));
   const int status = static_cast<int>(snap.at("status").as_int(0));
-  const bool act = role == client::Role::Player && isStarted && status == 0 &&
-                   turn == seat && session_.room_id() != 0;
+  const int seat = offlineKind_ == 1 ? boardCopy_.turn() : session_.seat();
+  const bool act = offlineKind_ == 1
+                       ? (started_ && status == 0 && turn == seat)
+                       : (session_.role() == client::Role::Player &&
+                          session_.game_started() && status == 0 &&
+                          turn == seat && session_.room_id() != 0);
 
   QVariantList legal;
   if (act) {
@@ -480,6 +548,19 @@ void GameBridge::joinRoom(int roomId, bool asObserver) {
 void GameBridge::leaveRoom() { session_.leave_room(); }
 
 bool GameBridge::movePawn(int x, int y) {
+  if (offlineKind_ != 0) {
+    const int seat = activeSeat();
+    const bool ok = boardCopy_.apply(seat, quoridor::Action::move(x, y));
+    if (ok) {
+      lastMoveText_ = QStringLiteral("%1 移动至 (%2, %3)")
+                          .arg(seatName(seat))
+                          .arg(x + 1)
+                          .arg(y + 1);
+      emit lastMoveChanged();
+    }
+    refreshBoard();
+    return ok;
+  }
   const bool ok = session_.move(x, y);
   if (!ok)
     refreshBoard(); // 状态可能已过期：重新同步界面
@@ -487,6 +568,21 @@ bool GameBridge::movePawn(int x, int y) {
 }
 
 bool GameBridge::placeWall(int x, int y, int dir) {
+  if (offlineKind_ != 0) {
+    const int seat = activeSeat();
+    const bool ok = boardCopy_.apply(seat, quoridor::Action::wall(x, y, dir));
+    if (ok) {
+      lastMoveText_ =
+          QStringLiteral("%1 在 (%2, %3) 放置%4")
+              .arg(seatName(seat))
+              .arg(x + 1)
+              .arg(y + 1)
+              .arg(dir == 0 ? QStringLiteral("横墙") : QStringLiteral("竖墙"));
+      emit lastMoveChanged();
+    }
+    refreshBoard();
+    return ok;
+  }
   const bool ok = session_.place_wall(x, y, dir);
   if (!ok)
     refreshBoard();
@@ -494,13 +590,29 @@ bool GameBridge::placeWall(int x, int y, int dir) {
 }
 
 bool GameBridge::resign() {
+  if (offlineKind_ != 0) {
+    const int seat = activeSeat();
+    const bool ok = boardCopy_.apply(seat, quoridor::Action::resign());
+    if (ok) {
+      lastMoveText_ = QStringLiteral("%1 认输").arg(seatName(seat));
+      emit lastMoveChanged();
+    }
+    refreshBoard();
+    return ok;
+  }
   const bool ok = session_.resign();
   if (!ok)
     refreshBoard();
   return ok;
 }
 
-bool GameBridge::restart() { return session_.restart(); }
+bool GameBridge::restart() {
+  if (offlineKind_ != 0) {
+    startOffline(offlineKind_);
+    return true;
+  }
+  return session_.restart();
+}
 
 QVariantMap GameBridge::checkWall(int x, int y, int dir) {
   QVariantMap m;
@@ -509,6 +621,20 @@ QVariantMap GameBridge::checkWall(int x, int y, int dir) {
     m[QStringLiteral("why")] = why;
     return m;
   };
+  if (offlineKind_ != 0) {
+    const int seat = activeSeat();
+    if (!started_)
+      return fail(QStringLiteral("对局尚未开始"));
+    if (boardCopy_.status() != quoridor::Status::Playing)
+      return fail(QStringLiteral("对局已结束"));
+    if (boardCopy_.turn() != seat)
+      return fail(QStringLiteral("还没轮到你"));
+    std::string why;
+    const bool ok = boardCopy_.can_place_wall(seat, x, y, dir, &why);
+    m[QStringLiteral("ok")] = ok;
+    m[QStringLiteral("why")] = ok ? QString() : qstr(why);
+    return m;
+  }
   if (session_.role() != client::Role::Player)
     return fail(QStringLiteral("观战者不能放置板子"));
   if (!session_.game_started())

@@ -11,9 +11,13 @@
 //     rename，不重连），改服务器地址立即重连并刷新房间列表。
 //   * board
 //   属性是给界面用的只读视图：快照字段（turn/status/winner/pawns/wallsLeft/walls）
-//     + 我方全部合法移动落点 legal（仅在 canAct 时非空）+ 每个墙的归属
+//     + 当前操作座位全部合法移动落点 legal（仅在 canAct 时非空）+ 每个墙的归属
 //     owner（分色显示）。 规则判定仍全部走 C++
 //     内核：界面放墙前的绿/红预览也调用 checkWall（内核 can_place_wall）。
+//   * 离线双人模式（offlineKind == 1）：本地 boardCopy_ 同时充当规则与状态源，
+//     不依赖 GameSession / 服务器；随机先手，activeSeat 始终跟随
+//     boardCopy_.turn()，
+//     界面颜色与键位因此随当前行棋方自然切换。离线期间忽略网络回调。
 #include <QObject>
 #include <QString>
 #include <QVariantList>
@@ -39,6 +43,11 @@ class GameBridge : public QObject {
   Q_PROPERTY(
       int roomRole READ roomRole NOTIFY roomChanged) // 0 无 / 1 玩家 / 2 观战
   Q_PROPERTY(int mySeat READ mySeat NOTIFY roomChanged) // 玩家座位 0/1，否则 -1
+  Q_PROPERTY(int offlineKind READ offlineKind NOTIFY
+                 offlineKindChanged) // 0 在线 / 1 离线双人 / 2 预留人机
+  Q_PROPERTY(bool inGame READ inGame NOTIFY roomChanged)
+  Q_PROPERTY(
+      int activeSeat READ activeSeat NOTIFY boardChanged) // 当前可操作座位
   Q_PROPERTY(bool started READ started NOTIFY roomChanged)
   Q_PROPERTY(QString seat0Name READ seat0Name NOTIFY roomChanged)
   Q_PROPERTY(QString seat1Name READ seat1Name NOTIFY roomChanged)
@@ -65,6 +74,9 @@ public:
   QString roomName() const { return roomName_; }
   int roomRole() const { return roomRole_; }
   int mySeat() const { return mySeat_; }
+  int offlineKind() const { return offlineKind_; }
+  bool inGame() const { return inRoom_ || offlineKind_ != 0; }
+  int activeSeat() const;
   bool started() const { return started_; }
   QString seat0Name() const { return seat0Name_; }
   QString seat1Name() const { return seat1Name_; }
@@ -85,6 +97,9 @@ public:
   Q_INVOKABLE void createRoom(const QString &roomName = QString());
   Q_INVOKABLE void joinRoom(int roomId, bool asObserver);
   Q_INVOKABLE void leaveRoom();
+  // 离线模式：kind 1 = 本地双人（随机先手）；kind 2 = 人机（尚未接入）
+  Q_INVOKABLE void startOffline(int kind);
+  Q_INVOKABLE void exitOffline();
 
   // 本地操作（仅当自己是玩家、对局已开始、轮到自己且合法时才生效）
   Q_INVOKABLE bool movePawn(int x, int y);
@@ -101,6 +116,7 @@ public:
 signals:
   void myNameChanged();
   void serverChanged();
+  void offlineKindChanged();
   void connectionChanged();
   void roomsChanged();
   void roomChanged();
@@ -140,6 +156,7 @@ private:
   QVariantList rooms_;
 
   bool inRoom_ = false;
+  int offlineKind_ = 0;
   QString roomName_;
   int roomRole_ = 0;
   int mySeat_ = -1;

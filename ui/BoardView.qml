@@ -3,6 +3,8 @@ import QtQuick
 // 墙棋棋盘视图：负责绘制棋盘/棋子/板子，并处理鼠标与键盘操作。
 //
 // 状态（全部来自桥接层上下文属性 game，规则判定一律走 C++ 内核）：
+//   * mySeat 取 game.activeSeat：在线时为固定玩家座位，离线双人时随当前行棋方切换，
+//     因此高亮色/合法落点/键位始终对应当前该走的一方，键位方向不翻转。
 //   * 空格 切换「移动棋子 / 放置板子」，放板子时按 T 切换横竖（开局默认横向）。
 //   * 移动状态：亮点 = 我方全部合法落点（内核 legal_moves）。
 //       - 鼠标：点中亮点直接走子；
@@ -21,7 +23,7 @@ Item {
     // ---------------- 来自桥接层的只读状态 ----------------
     readonly property var board: game.board
     readonly property bool isPlayer: game.roomRole === 1
-    readonly property int mySeat: game.mySeat
+    readonly property int mySeat: game.activeSeat
     readonly property bool canAct: game.canAct
     readonly property bool started: game.started
     readonly property int status: (board && board.status !== undefined) ? board.status : 0
@@ -339,7 +341,7 @@ Item {
 
     // ---------------- 提示条文本 ----------------
     readonly property string baseHint: {
-        if (!game.inRoom)
+        if (!game.inGame)
             return "";
         if (!started)
             return "等待对手加入，对局即将开始…";
@@ -366,7 +368,7 @@ Item {
         return (wallDir === 0 ? "横向" : "竖向") + "板子 · 把鼠标移到棋盘上预览落点，T 切换横竖，空格切回移动";
     }
     readonly property int baseHintKind: {
-        if (!game.inRoom || !started || status !== 0 || !isPlayer || !canAct)
+        if (!game.inGame || !started || status !== 0 || !isPlayer || !canAct)
             return 0;
         if (mode === 0) {
             if (transit)
@@ -758,8 +760,13 @@ Item {
             ++bv.boardRevision;
             bv.validateTransit();
             bv.refreshHover();
-            if (game.inRoom)
+            if (game.inGame)
                 bv.forceActiveFocus();
+        }
+        function onOfflineKindChanged() {
+            ++bv.boardRevision;
+            bv.resetForNewGame();
+            bv.forceActiveFocus();
         }
         function onConnectionChanged() {
             ++bv.boardRevision;

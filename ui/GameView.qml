@@ -10,6 +10,9 @@ Item {
     readonly property int winner: (board && board.winner !== undefined) ? board.winner : -1
     readonly property var wallsLeft: (board && board.wallsLeft !== undefined) ? board.wallsLeft : [10, 10]
 
+    readonly property bool isOffline: game.offlineKind !== 0
+    readonly property bool isLocal2P: game.offlineKind === 1
+
     readonly property real sideW: 292
     readonly property real colGap: 24
     readonly property real headH: 44
@@ -31,10 +34,14 @@ Item {
         if (!game.started)
             return "等待对手加入…";
         if (status === 1) {
+            if (gv.isLocal2P)
+                return seatName(winner) + " 获胜";
             if (game.roomRole === 1)
                 return winner === game.mySeat ? "你赢了！" : "你输了";
             return seatName(winner) + " 获胜";
         }
+        if (gv.isLocal2P)
+            return "轮到 " + seatName(turn) + " 走棋";
         if (game.roomRole === 1) {
             return turn === game.mySeat ? "轮到你走棋" : ("等待 " + seatName(turn) + " 走棋");
         }
@@ -44,10 +51,14 @@ Item {
         if (!game.started)
             return "wait";
         if (status === 1) {
+            if (gv.isLocal2P)
+                return "over";
             if (game.roomRole === 1)
                 return winner === game.mySeat ? "win" : "over";
             return "over";
         }
+        if (gv.isLocal2P)
+            return turn === 0 ? "blue" : "orange";
         if (game.roomRole === 1)
             return turn === game.mySeat ? "mine" : "theirs";
         return "theirs";
@@ -198,10 +209,11 @@ Item {
 
         UiButton {
             id: backBtn
-            text: "← 离开房间"
+            objectName: "backButton"
+            text: gv.isOffline ? "← 退出离线" : "← 离开房间"
             small: true
             anchors.verticalCenter: parent.verticalCenter
-            onClicked: game.leaveRoom()
+            onClicked: gv.isOffline ? game.exitOffline() : game.leaveRoom()
         }
 
         Row {
@@ -222,20 +234,20 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
             }
 
-            // 身份标签
+            // 身份标签（离线双人不显示"你"，显示当前回合的颜色）
             Rectangle {
                 width: roleText.implicitWidth + 18
                 height: 24
                 radius: 12
                 anchors.verticalCenter: parent.verticalCenter
-                color: game.roomRole === 2 ? Qt.rgba(1, 1, 1, 0.06) : (game.mySeat === 1 ? Qt.rgba(0.984, 0.573, 0.235, 0.16) : Qt.rgba(0.376, 0.647, 0.980, 0.16))
+                color: gv.isLocal2P ? (gv.turn === 0 ? Qt.rgba(0.376, 0.647, 0.980, 0.16) : Qt.rgba(0.984, 0.573, 0.235, 0.16)) : (game.roomRole === 2 ? Qt.rgba(1, 1, 1, 0.06) : (game.mySeat === 1 ? Qt.rgba(0.984, 0.573, 0.235, 0.16) : Qt.rgba(0.376, 0.647, 0.980, 0.16)))
                 border.width: 1
-                border.color: game.roomRole === 2 ? "#2a3a52" : (game.mySeat === 1 ? Qt.rgba(0.984, 0.573, 0.235, 0.4) : Qt.rgba(0.376, 0.647, 0.980, 0.4))
+                border.color: gv.isLocal2P ? (gv.turn === 0 ? Qt.rgba(0.376, 0.647, 0.980, 0.4) : Qt.rgba(0.984, 0.573, 0.235, 0.4)) : (game.roomRole === 2 ? "#2a3a52" : (game.mySeat === 1 ? Qt.rgba(0.984, 0.573, 0.235, 0.4) : Qt.rgba(0.376, 0.647, 0.980, 0.4)))
                 Text {
                     id: roleText
                     anchors.centerIn: parent
-                    text: game.roomRole === 2 ? "观战" : ("玩家 · 座位 " + (game.mySeat + 1))
-                    color: game.roomRole === 2 ? "#b8c4d6" : (game.mySeat === 1 ? "#fed7aa" : "#bfdbfe")
+                    text: gv.isLocal2P ? ("双人同屏 · " + (gv.turn === 0 ? "蓝方" : "橙方")) : (game.roomRole === 2 ? "观战" : ("玩家 · 座位 " + (game.mySeat + 1)))
+                    color: gv.isLocal2P ? (gv.turn === 0 ? "#bfdbfe" : "#fed7aa") : (game.roomRole === 2 ? "#b8c4d6" : (game.mySeat === 1 ? "#fed7aa" : "#bfdbfe"))
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
                 }
@@ -250,9 +262,9 @@ Item {
             width: bannerLabel.implicitWidth + 34
             height: 34
             radius: 17
-            color: gv.bannerStyle === "mine" ? Qt.rgba(0.949, 0.706, 0.361, 0.20) : gv.bannerStyle === "win" ? Qt.rgba(0.176, 0.831, 0.749, 0.16) : gv.bannerStyle === "over" ? Qt.rgba(0.984, 0.443, 0.522, 0.12) : gv.bannerStyle === "wait" ? Qt.rgba(0.949, 0.706, 0.361, 0.10) : Qt.rgba(1, 1, 1, 0.05)
+            color: gv.bannerStyle === "mine" ? Qt.rgba(0.949, 0.706, 0.361, 0.20) : gv.bannerStyle === "win" ? Qt.rgba(0.176, 0.831, 0.749, 0.16) : gv.bannerStyle === "over" ? Qt.rgba(0.984, 0.443, 0.522, 0.12) : gv.bannerStyle === "wait" ? Qt.rgba(0.949, 0.706, 0.361, 0.10) : gv.bannerStyle === "blue" ? Qt.rgba(0.376, 0.647, 0.980, 0.16) : gv.bannerStyle === "orange" ? Qt.rgba(0.984, 0.573, 0.235, 0.16) : Qt.rgba(1, 1, 1, 0.05)
             border.width: 1
-            border.color: gv.bannerStyle === "mine" ? Qt.rgba(0.949, 0.706, 0.361, 0.45) : gv.bannerStyle === "win" ? Qt.rgba(0.176, 0.831, 0.749, 0.40) : gv.bannerStyle === "over" ? Qt.rgba(0.984, 0.443, 0.522, 0.32) : gv.bannerStyle === "wait" ? Qt.rgba(0.949, 0.706, 0.361, 0.25) : Qt.rgba(1, 1, 1, 0.085)
+            border.color: gv.bannerStyle === "mine" ? Qt.rgba(0.949, 0.706, 0.361, 0.45) : gv.bannerStyle === "win" ? Qt.rgba(0.176, 0.831, 0.749, 0.40) : gv.bannerStyle === "over" ? Qt.rgba(0.984, 0.443, 0.522, 0.32) : gv.bannerStyle === "wait" ? Qt.rgba(0.949, 0.706, 0.361, 0.25) : gv.bannerStyle === "blue" ? Qt.rgba(0.376, 0.647, 0.980, 0.45) : gv.bannerStyle === "orange" ? Qt.rgba(0.984, 0.573, 0.235, 0.45) : Qt.rgba(1, 1, 1, 0.085)
             Behavior on color {
                 ColorAnimation {
                     duration: 160
@@ -263,7 +275,7 @@ Item {
                 id: bannerLabel
                 anchors.centerIn: parent
                 text: gv.bannerText
-                color: gv.bannerStyle === "mine" ? "#ffe1ac" : gv.bannerStyle === "win" ? "#99f6e4" : gv.bannerStyle === "over" ? "#fecdd3" : gv.bannerStyle === "wait" ? "#fbd38d" : "#b8c4d6"
+                color: gv.bannerStyle === "mine" ? "#ffe1ac" : gv.bannerStyle === "win" ? "#99f6e4" : gv.bannerStyle === "over" ? "#fecdd3" : gv.bannerStyle === "wait" ? "#fbd38d" : gv.bannerStyle === "blue" ? "#bfdbfe" : gv.bannerStyle === "orange" ? "#fed7aa" : "#b8c4d6"
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
             }
@@ -329,7 +341,7 @@ Item {
                 playerName: game.seat0Name
                 wallsLeft: gv.wallsLeft[0]
                 active: game.started && gv.status === 0 && gv.turn === 0
-                isMe: game.roomRole === 1 && game.mySeat === 0
+                isMe: !gv.isLocal2P && game.roomRole === 1 && game.mySeat === 0
             }
 
             Text {
@@ -350,11 +362,12 @@ Item {
                 playerName: game.seat1Name
                 wallsLeft: gv.wallsLeft[1]
                 active: game.started && gv.status === 0 && gv.turn === 1
-                isMe: game.roomRole === 1 && game.mySeat === 1
+                isMe: !gv.isLocal2P && game.roomRole === 1 && game.mySeat === 1
             }
 
             // 观战者
             Item {
+                visible: !gv.isOffline
                 width: gv.sideW
                 height: 18
                 Text {
@@ -425,6 +438,7 @@ Item {
                 spacing: 10
 
                 UiButton {
+                    objectName: "resignButton"
                     width: (actionRow.width - 10) / 2
                     text: "认输"
                     kind: "danger"
@@ -432,6 +446,7 @@ Item {
                     onClicked: game.resign()
                 }
                 UiButton {
+                    objectName: "restartButton"
                     width: (actionRow.width - 10) / 2
                     text: "重开"
                     usable: game.roomRole === 1 && game.started
@@ -442,7 +457,7 @@ Item {
             // 规则与操作说明（窗口较矮时用精简版，保证侧栏完整可见）
             Text {
                 width: gv.sideW
-                text: gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 座位 1，橙墙 = 座位 2；认输单方生效，重开需双方确认。" : "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 座位 1，橙墙 = 座位 2；预览绿色可行、红色不可行。\n" + "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。"
+                text: gv.isLocal2P ? (gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 蓝方，橙墙 = 橙方；重开随机先手。" : "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" + "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 蓝方，橙墙 = 橙方；预览绿色可行、红色不可行。\n" + "认输：当前行棋方认输即结束；重开：立即重新随机先手。") : (gv.compactSide ? "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；蓝墙 = 座位 1，橙墙 = 座位 2；认输单方生效，重开需双方确认。" : "标准 Quoridor：9×9 棋盘，每人 10 面墙，先到对侧底线者胜；禁止用墙封死任一方。\n" + "操作：空格切换「移动棋子 / 放置板子」；移动时用 WASD 或方向键，与对方紧邻时越过对方直跳到身后一格，直跳被墙或边界挡住时才可斜跳到对方两侧，按回原位即撤回；" + "放板子时把鼠标移到棋盘上找最近十字点，T 切换横竖。\n" + "蓝墙 = 座位 1，橙墙 = 座位 2；预览绿色可行、红色不可行。\n" + "认输：单方点击立即生效；重开：需双方各点一次「重开」确认；每局先手随机决定。")
                 color: "#75839a"
                 font.pixelSize: 12
                 lineHeight: 1.5
