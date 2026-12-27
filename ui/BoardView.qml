@@ -101,6 +101,17 @@ Item {
     // 由透明度与缩放动画出场），之后鼠标移到其它十字点 / 按 T 时才启用平滑过渡。
     property bool ghostAnimate: false
 
+    // 放墙预览校验缓存：鼠标在同一十字点 / 朝向 / 同一棋局版本内移动时不重复
+    // 调 game.checkWall（内核每次校验要做两次 9×9 BFS 连通性检查）。
+    property int boardRevision: 0
+    property int wallCheckCount: 0 // 实际调用 checkWall 的次数（诊断 / 测试用）
+    property int wallCacheRev: -1
+    property int wallCacheX: -1
+    property int wallCacheY: -1
+    property int wallCacheDir: -1
+    property bool wallCacheOk: false
+    property string wallCacheWhy: ""
+
     property string flashText: ""
     property int flashKind: 2
 
@@ -216,6 +227,22 @@ Item {
         return "不能移动到那里";
     }
 
+    // 放墙可行性与原因：同一 (x, y, dir) 且棋局版本未变时复用上次结果
+    function refreshWallCheck(x, y, dir) {
+        if (wallCacheRev !== boardRevision || wallCacheX !== x || wallCacheY !== y || wallCacheDir !== dir) {
+            var r = game.checkWall(x, y, dir);
+            ++wallCheckCount;
+            wallCacheOk = r.ok === true;
+            wallCacheWhy = wallCacheOk ? "" : (r.why && r.why.length > 0 ? r.why : "不能放在这里");
+            wallCacheX = x;
+            wallCacheY = y;
+            wallCacheDir = dir;
+            wallCacheRev = boardRevision;
+        }
+        previewOk = wallCacheOk;
+        previewWhy = wallCacheWhy;
+    }
+
     // 鼠标悬停 / 板子预览刷新
     function refreshHover() {
         var wasPreview = previewActive; // 刷新前预览是否已显示（决定滑动动画）
@@ -255,9 +282,7 @@ Item {
             previewActive = true;
             previewX = nx;
             previewY = ny;
-            var r = game.checkWall(previewX, previewY, wallDir);
-            previewOk = r.ok === true;
-            previewWhy = previewOk ? "" : (r.why && r.why.length > 0 ? r.why : "不能放在这里");
+            refreshWallCheck(previewX, previewY, wallDir);
             if (!wasPreview) {
                 // 本帧定位完成后，再允许后续移动 / 转向走平滑动画
                 Qt.callLater(function () {
@@ -671,21 +696,25 @@ Item {
     Connections {
         target: game
         function onBoardChanged() {
+            ++bv.boardRevision;
             bv.syncFromBoard();
             bv.syncWalls();
             bv.validateTransit();
             bv.refreshHover();
         }
         function onGameReset() {
+            ++bv.boardRevision;
             bv.resetForNewGame();
         }
         function onRoomChanged() {
+            ++bv.boardRevision;
             bv.validateTransit();
             bv.refreshHover();
             if (game.inRoom)
                 bv.forceActiveFocus();
         }
         function onConnectionChanged() {
+            ++bv.boardRevision;
             bv.validateTransit();
             bv.refreshHover();
         }

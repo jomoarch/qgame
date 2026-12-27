@@ -210,11 +210,11 @@ private slots:
     auto *createBtn =
         findByObjectName(win->contentItem(), QStringLiteral("createRoomBtn"));
     QVERIFY2(createBtn, "找不到创建房间按钮");
-    QTest::mouseClick(
-        win, Qt::LeftButton, Qt::NoModifier,
-        createBtn
-            ->mapToScene(QPointF(createBtn->width() / 2, createBtn->height() / 2))
-            .toPoint());
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      createBtn
+                          ->mapToScene(QPointF(createBtn->width() / 2,
+                                               createBtn->height() / 2))
+                          .toPoint());
     QTest::qWait(150);
     auto *createDlg =
         win->findChild<QQuickItem *>(QStringLiteral("createRoomDialog"));
@@ -233,12 +233,11 @@ private slots:
     auto *confirmBtn = findByObjectName(win->contentItem(),
                                         QStringLiteral("createRoomConfirmBtn"));
     QVERIFY2(confirmBtn, "找不到创建房间确认按钮");
-    QTest::mouseClick(
-        win, Qt::LeftButton, Qt::NoModifier,
-        confirmBtn
-            ->mapToScene(
-                QPointF(confirmBtn->width() / 2, confirmBtn->height() / 2))
-            .toPoint());
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      confirmBtn
+                          ->mapToScene(QPointF(confirmBtn->width() / 2,
+                                               confirmBtn->height() / 2))
+                          .toPoint());
     QTest::qWait(100);
     QVERIFY2(!createDlg->isVisible(), "提交后创建房间弹窗应关闭");
     QVERIFY2(waitFor([&] { return bridge.inRoom(); }), "进入房间超时");
@@ -395,9 +394,12 @@ private slots:
     QCOMPARE(qRound(ghost->rotation()), 0);
 
     // 预览转向动画：按 T 绕中心旋转 90° 变成竖向，中心和位置不变；再按 T
-    // 转回横向
+    // 转回横向。朝向变化必须重新校验（缓存只对同一朝向有效）。
+    const int checksBeforeDir = bv->property("wallCheckCount").toInt();
+    QVERIFY2(checksBeforeDir >= 1, "首次预览应调用 checkWall");
     pressKey(win, bv, Qt::Key_T);
     QCOMPARE(bv->property("wallDir").toInt(), 1);
+    QCOMPARE(bv->property("wallCheckCount").toInt(), checksBeforeDir + 1);
     bool sawMidRotation = false;
     QVERIFY2(waitFor([&] {
                const qreal r = ghost->rotation();
@@ -413,8 +415,18 @@ private slots:
     shot(win, QStringLiteral("06b_wall_preview_vertical.png"));
     pressKey(win, bv, Qt::Key_T);
     QCOMPARE(bv->property("wallDir").toInt(), 0);
+    QCOMPARE(bv->property("wallCheckCount").toInt(), checksBeforeDir + 2);
     QVERIFY2(waitFor([&] { return qRound(ghost->rotation()) == 0; }),
              "预览板子未转回 0°");
+
+    // 预览校验缓存：同一十字点内小幅移动复用结果，不重复调用 checkWall
+    moveTo(win, bv,
+           geo.cross(0, 0) + QPointF(geo.cell * 0.30, geo.cell * 0.22));
+    QCOMPARE(bv->property("previewX").toInt(), 0);
+    QCOMPARE(bv->property("previewY").toInt(), 0);
+    QCOMPARE(bv->property("wallCheckCount").toInt(), checksBeforeDir + 2);
+    QVERIFY2(bv->property("previewOk").toBool(),
+             "缓存命中时预览结果应保持可行");
 
     // 点击放置：蓝墙出现在 (0,0,0)，归属座位 0
     QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
@@ -437,6 +449,9 @@ private slots:
       QVERIFY2(foundAliceWall, "未找到 Alice 的蓝墙 (0,0,0,0)");
     }
     QVERIFY(waitFor([&] { return !bridge.canAct(); })); // 轮到 bob
+    // 落墙导致棋局版本变化：缓存失效，鼠标仍在原十字点时也会重新校验
+    QVERIFY2(bv->property("wallCheckCount").toInt() > checksBeforeDir + 2,
+             "棋盘变化后应让放墙预览缓存失效");
     QTest::qWait(300);
     shot(win, QStringLiteral("07_wall_placed.png"));
 
@@ -447,6 +462,7 @@ private slots:
              "alice 未同步 bob 第二面墙");
     QVERIFY(bridge.canAct());
     // 相邻的十字点 (1,0) 横向与已放下的 H(0,0) 共享格边 -> 不可行（红色）
+    const int checksBeforeNewCross = bv->property("wallCheckCount").toInt();
     moveTo(win, bv, geo.cross(1, 0));
     QVERIFY(bv->property("previewActive").toBool());
     QCOMPARE(bv->property("previewX").toInt(), 1);
@@ -454,6 +470,14 @@ private slots:
     QVERIFY2(!bv->property("previewOk").toBool(), "重叠墙应判定不可行");
     QVERIFY(!bv->property("previewWhy").toString().isEmpty());
     QCOMPARE(bv->property("hintKind").toInt(), 2);
+    QCOMPARE(bv->property("wallCheckCount").toInt(), checksBeforeNewCross + 1);
+    // 新十字点内小幅移动：仍命中缓存
+    moveTo(win, bv,
+           geo.cross(1, 0) + QPointF(-geo.cell * 0.25, geo.cell * 0.12));
+    QCOMPARE(bv->property("previewX").toInt(), 1);
+    QCOMPARE(bv->property("previewY").toInt(), 0);
+    QCOMPARE(bv->property("wallCheckCount").toInt(), checksBeforeNewCross + 1);
+    QVERIFY2(!bv->property("previewOk").toBool(), "缓存命中时应保持不可行");
     shot(win, QStringLiteral("08_wall_preview_red.png"));
 
     // 鼠标移出棋盘：预览消失
@@ -610,11 +634,11 @@ private slots:
     // 18) 创建房间时房间名留空 -> 使用默认名称 <我的名称>的房间
     bridge.leaveRoom();
     QVERIFY2(waitFor([&] { return !bridge.inRoom(); }), "离开观战房间超时");
-    QTest::mouseClick(
-        win, Qt::LeftButton, Qt::NoModifier,
-        createBtn
-            ->mapToScene(QPointF(createBtn->width() / 2, createBtn->height() / 2))
-            .toPoint());
+    QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier,
+                      createBtn
+                          ->mapToScene(QPointF(createBtn->width() / 2,
+                                               createBtn->height() / 2))
+                          .toPoint());
     QTest::qWait(150);
     QVERIFY2(createDlg->isVisible(), "再次点击创建房间应弹出输入框");
     roomInput->setProperty("text", QString());
