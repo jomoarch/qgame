@@ -206,23 +206,23 @@ void Game::move_targets(int seat, std::vector<Pos> &out) const {
       continue;
     }
 
-    // 与对手正交相邻：把对手所在格当中转格，可以一步到达对手周围的可走落点。
-    // 落点是否可达只看"对手格 → 落点"这一条边（中间的 P→O 边因相邻已通）。
-    // 1) 直跳：越过对手落到正后方一格
+    // 与对手正交相邻：把对手所在格当中转格。
+    // 标准规则：先尝试直跳（越过对手落到正后方一格）；只有直跳被墙或棋盘
+    // 边界挡住时，才允许斜落到对手两侧的格子。
     const int jx = tx + d[0];
     const int jy = ty + d[1];
-    if (inside(jx, jy) && !blocked(tx, ty, jx, jy))
+    if (inside(jx, jy) && !blocked(tx, ty, jx, jy)) {
       out.push_back({jx, jy});
+      continue;
+    }
 
-    // 2) 两侧落点：任何时候都允许（不再要求直跳先被挡住）
+    // 直跳被挡：斜落点只看"对手格 → 落点"这条边是否被墙挡住
     const int P[2][2] = {{-d[1], d[0]}, {d[1], -d[0]}};
     for (const auto &p : P) {
       const int sx = tx + p[0];
       const int sy = ty + p[1];
       if (!inside(sx, sy))
         continue;
-      if (sx == me.x && sy == me.y)
-        continue; // 跳回原位不算走子（界面按撤回处理）
       if (blocked(tx, ty, sx, sy))
         continue;
       out.push_back({sx, sy});

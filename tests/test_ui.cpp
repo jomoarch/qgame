@@ -2,6 +2,7 @@
 // 当作玩家 Alice， 再用一个 GameSession 当作对手 Bob，通过键盘 /
 // 鼠标事件驱动棋盘界面并断言：
 //   * 键盘走子、相邻对方中转（先到对方格再到落点）、跳回原位撤回；
+//     跳跃按标准规则：直跳畅通时只能直跳，被墙或边界挡住时才可斜跳；
 //   * 空格切换移动/放板子、T
 //   切换横竖、鼠标最近十字点预览（绿=可行/红=不可行）与放置；
 //   * 蓝/橙墙归属、认输、重开重置（模式/朝向/棋盘），并输出各阶段截图（build-ui/shots）。
@@ -304,22 +305,23 @@ private slots:
     QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4));
     QVERIFY(waitFor([&] { return !bridge.canAct(); })); // 轮到 bob
 
-    // Bob 放一面横墙 (7,7) 过渡回合（橙色墙）
-    QVERIFY2(bob.place_wall(7, 7, 0), "bob 放墙失败");
+    // Bob 放一面横墙 (4,5) 过渡回合（橙色墙）；它同时挡住 (5,5)→(5,6)
+    // 的直跳，后面用来验证"直跳被墙挡住时才可斜跳"
+    QVERIFY2(bob.place_wall(4, 5, 0), "bob 放墙失败");
     QVERIFY2(waitFor([&] { return wallsOf(bridge).size() == 1; }),
              "alice 未同步 bob 的墙");
     QVERIFY(bridge.canAct());
     {
       const QVariantList w = wallsOf(bridge).first().toList();
-      QCOMPARE(w.value(0).toInt(), 7);
-      QCOMPARE(w.value(1).toInt(), 7);
+      QCOMPARE(w.value(0).toInt(), 4);
+      QCOMPARE(w.value(1).toInt(), 5);
       QCOMPARE(w.value(2).toInt(), 0);
       QCOMPARE(w.value(3).toInt(), 1); // 座位 1 -> 橙色
     }
     QTest::qWait(250);
 
-    // 8) 相邻对方：按 S 踩上 bob（中转），按 W 撤回，再按 S 中转、按 D 侧跳到
-    // (6,5)
+    // 8) 相邻对方：按 S 踩上 bob（中转），按 W 撤回，再按 S 中转；
+    //    此时直跳 (5,6) 被 H(4,5) 挡住，只能斜跳：按 D 到 (6,5)
     pressKey(win, bv, Qt::Key_S);
     QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4)); // 还没真正移动
     QVERIFY2(bv->property("transit").toBool(), "按 S 应进入中转状态");
@@ -328,6 +330,12 @@ private slots:
     QTest::qWait(250);
     shot(win, QStringLiteral("04_transit.png"));
 
+    // 直跳被墙挡住时按 S（正后方）应被拒绝并说明原因
+    pressKey(win, bv, Qt::Key_S);
+    QVERIFY2(bv->property("transit").toBool(), "直跳失败后应仍停在中转状态");
+    QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4));
+    QCOMPARE(bv->property("hintKind").toInt(), 2);
+
     pressKey(win, bv, Qt::Key_W);
     QVERIFY2(!bv->property("transit").toBool(), "按回原位应撤回中转");
     QCOMPARE(pawnAt(bridge, 0), QPoint(5, 4));
@@ -335,7 +343,7 @@ private slots:
 
     pressKey(win, bv, Qt::Key_S);
     QVERIFY(bv->property("transit").toBool());
-    pressKey(win, bv, Qt::Key_D); // (5,5) 的右侧落点 (6,5)
+    pressKey(win, bv, Qt::Key_D); // 直跳被 H(4,5) 挡住 -> 斜落到 (6,5)
     QCOMPARE(pawnAt(bridge, 0), QPoint(6, 5));
     // 两段动画：第一段先到对方格 (5,5)，第二段再到 (6,5)
     QVERIFY2(bv->property("viaActive").toBool(), "应处于两段动画中");
@@ -353,8 +361,8 @@ private slots:
              "bob 未同步跳跃结果");
     QVERIFY(waitFor([&] { return !bridge.canAct(); }));
 
-    // Bob 走一步 (5,5)->(5,6)，轮到 Alice 放板子
-    bobMove(5, 6);
+    // Bob 走一步 (5,5)->(5,4)，轮到 Alice 放板子
+    bobMove(5, 4);
     QVERIFY(bridge.canAct());
     QTest::qWait(200);
 

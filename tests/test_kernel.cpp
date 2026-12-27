@@ -133,11 +133,11 @@ int main() {
     CHECK(g.can_place_wall(0, 1, 0, 0));  // 端点 T 形
   }
 
-  // 4. 跳跃规则：与对手正交相邻时，对手格可当中转格，一步到达对手周围的可走落点
+  // 4. 跳跃规则（标准）：与对手正交相邻时优先直跳；只有直跳被墙或棋盘边界
+  //    挡住时才允许斜落到对手两侧
   {
     Game g;
     CHECK(load(g, make_snap(0, 4, 0, 4, 1, 10, 10)));
-    // 直跳与两侧落点（斜跳）同时可用
     const std::vector<Pos> tg = g.legal_moves(0);
     auto has = [&](int x, int y) {
       for (const Pos &p : tg) {
@@ -146,32 +146,39 @@ int main() {
       }
       return false;
     };
-    CHECK(tg.size() == 5);
+    // 直跳畅通：只能直跳，不能斜跳
+    CHECK(tg.size() == 3);
     CHECK(has(4, 2));  // 直跳
-    CHECK(has(3, 1));  // 左侧落点
-    CHECK(has(5, 1));  // 右侧落点
     CHECK(has(3, 0));  // 普通左移
     CHECK(has(5, 0));  // 普通右移
     CHECK(!has(4, 1)); // 对手占着，不能落子
+    CHECK(!has(3, 1)); // 直跳畅通时不允许斜跳
+    CHECK(!has(5, 1));
     CHECK(!has(4, 0)); // 原地不算目标
     CHECK(g.can_move_to(0, 4, 2));
-    CHECK(g.can_move_to(0, 3, 1));
-    CHECK(g.can_move_to(0, 5, 1));
+    CHECK(!g.can_move_to(0, 3, 1));
+    CHECK(!g.can_move_to(0, 5, 1));
     CHECK(!g.can_move_to(0, 4, 1)); // 对手占着
     std::string why;
     CHECK(g.apply(0, Action::move(4, 2), &why));
     CHECK(g.pawn(0).y == 2 && g.turn() == 1);
-    // seat1 现在与 seat0 紧邻：普通三格 + 直跳/两侧落点三格
-    CHECK(g.legal_moves(1).size() == 6);
+    // seat1 在 (4,1)、seat0 在 (4,2)：直跳 (4,3) 畅通
+    // -> 普通三格 (4,0)/(3,1)/(5,1) + 直跳 1 格，共 4 格；不能斜跳到
+    // (3,2)/(5,2)
+    CHECK(g.legal_moves(1).size() == 4);
+    CHECK(g.can_move_to(1, 4, 3));
+    CHECK(!g.can_move_to(1, 3, 2));
+    CHECK(!g.can_move_to(1, 5, 2));
     CHECK(g.legal_moves(5).empty()); // 无效座位
   }
   {
-    // 直跳被横墙挡住：两侧落点仍可
+    // 直跳被横墙挡住：可以斜落到两侧
     Game g;
     CHECK(load(g, make_snap(0, 4, 0, 4, 1, 9, 10, {{3, 1, 0}})));
     CHECK(!g.can_move_to(0, 4, 2));
     CHECK(g.can_move_to(0, 3, 1));
     CHECK(g.can_move_to(0, 5, 1));
+    CHECK(g.legal_moves(0).size() == 4);
   }
   {
     // 一侧落点被墙挡（对手格→落点 之间），另一侧仍可
@@ -180,18 +187,21 @@ int main() {
     CHECK(!g.can_move_to(0, 4, 2));
     CHECK(!g.can_move_to(0, 3, 1));
     CHECK(g.can_move_to(0, 5, 1));
+    CHECK(!g.can_move_to(0, 3, 0));
+    CHECK(g.legal_moves(0).size() == 2);
   }
   {
-    // 判定只针对"对手格→落点"这条边：自己→侧格被墙挡不影响斜到对手另一侧
-    // seat0 在 (4,3)，对手 (4,4)，V(3,2) 挡住 (4,3)→(3,3)，但不挡 (4,4)→(3,4)
+    // 判定只针对"对手格→落点"这条边：自己→侧格被墙挡不影响斜到该侧
+    // seat0 在 (4,3)，对手 (4,4)；H(3,4) 挡住直跳 (4,4)→(4,5)，
+    // V(3,2) 挡住 (4,3)→(3,3)，但不挡 (4,4)→(3,4)
     Game g;
-    CHECK(load(g, make_snap(0, 4, 3, 4, 4, 9, 10, {{3, 2, 1}})));
+    CHECK(load(g, make_snap(0, 4, 3, 4, 4, 8, 10, {{3, 4, 0}, {3, 2, 1}})));
+    CHECK(!g.can_move_to(0, 4, 5)); // 直跳被墙挡
     CHECK(g.can_move_to(0, 3, 4));
     CHECK(g.can_move_to(0, 5, 4));
-    CHECK(g.can_move_to(0, 4, 5));
   }
   {
-    // 直跳目标越界（对手在底边）：两侧落点仍可
+    // 直跳目标越界（对手在底边）：可以斜落到两侧
     Game g;
     CHECK(load(g, make_snap(0, 4, 7, 4, 8, 10, 10)));
     CHECK(!g.can_move_to(0, 4, 8));
@@ -211,7 +221,7 @@ int main() {
     CHECK(g.can_move_to(0, 2, 0));
   }
   {
-    // 斜跳落到目标行直接获胜
+    // 直跳被边界挡住时可斜跳，落到目标行直接获胜
     Game g;
     CHECK(load(g, make_snap(0, 4, 7, 4, 8, 10, 10)));
     CHECK(g.apply(0, Action::move(3, 8)));

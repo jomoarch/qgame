@@ -7,7 +7,8 @@ import QtQuick
 //   * 移动状态：亮点 = 我方全部合法落点（内核 legal_moves）。
 //       - 鼠标：点中亮点直接走子；
 //       - 键盘：WASD / 方向键。按一步若落在亮点上直接走子；若那格是相邻的对方棋子，
-//         进入"中转"状态（对方棋子变中转格），再按一次方向键跳到相邻落点；
+//         进入"中转"状态（对方棋子变中转格），再按一次方向键跳向相邻落点
+//         （规则：直跳畅通时只能直跳到正后方；直跳被墙或边界挡住时才可斜跳到两侧）；
 //         第二段按回原位视为撤回操作；越界 / 被墙挡住的落点按非法处理（红字提示）。
 //   * 放板子状态：鼠标在棋盘内时寻找最近十字点，预览绿色可行 / 红色不可行
 //         （可行性与原因由 game.checkWall 调内核 can_place_wall 给出）。
@@ -224,7 +225,50 @@ Item {
         var p0 = pawnPos(0), p1 = pawnPos(1);
         if ((p0.x === x && p0.y === y) || (p1.x === x && p1.y === y))
             return "该格已有棋子";
+        var me = pawnPos(mySeat), op = pawnPos(1 - mySeat);
+        if (me.x >= 0 && op.x >= 0 && Math.abs(me.x - op.x) + Math.abs(me.y - op.y) === 1 && Math.abs(op.x - x) + Math.abs(op.y - y) === 1) {
+            var jx = 2 * op.x - me.x;
+            var jy = 2 * op.y - me.y;
+            if (x === jx && y === jy)
+                return "被墙挡住了，不能直跳";
+            // 对方棋子的侧格（斜落点）：只有直跳被墙或边界挡住时才允许
+            if (isLegalTarget(jx, jy))
+                return "直跳未被挡住，不能斜跳";
+            return "被墙挡住了，不能斜跳";
+        }
         return "不能移动到那里";
+    }
+
+    // 相邻对手时是否存在中转落点（第二段能落到的合法格，不含我方原位）
+    function hasJumpTarget() {
+        var me = pawnPos(mySeat);
+        var op = pawnPos(1 - mySeat);
+        var list = (board && board.legal) ? board.legal : [];
+        for (var i = 0; i < list.length; ++i) {
+            if (list[i][0] === me.x && list[i][1] === me.y)
+                continue;
+            if (Math.abs(list[i][0] - op.x) + Math.abs(list[i][1] - op.y) === 1)
+                return true;
+        }
+        return false;
+    }
+
+    // 中转第二段按了非法方向时的提示原因
+    function transitWhy(nx, ny) {
+        if (nx < 0 || nx > 8 || ny < 0 || ny > 8)
+            return "前方是棋盘边界";
+        var me = pawnPos(mySeat);
+        var op = pawnPos(1 - mySeat);
+        if (Math.abs(nx - op.x) + Math.abs(ny - op.y) === 1) {
+            var jx = 2 * op.x - me.x;
+            var jy = 2 * op.y - me.y;
+            if (nx === jx && ny === jy)
+                return "直跳被墙或边界挡住，只能斜跳";
+            if (isLegalTarget(jx, jy))
+                return "直跳未被挡住，不能斜跳";
+            return "被墙挡住了，不能斜跳";
+        }
+        return "不能跳到那里";
     }
 
     // 放墙可行性与原因：同一 (x, y, dir) 且棋局版本未变时复用上次结果
@@ -307,7 +351,7 @@ Item {
             return "等待对手走棋…";
         if (mode === 0) {
             if (transit)
-                return "对方棋子已作为中转：再按一次方向键跳到相邻落点，按回原位可撤回";
+                return "对方棋子已作为中转：再按一次方向键跳向亮点落点（直跳优先，被挡时可斜跳），按回原位可撤回";
             if (hoverCellX >= 0 && hoverOk)
                 return "点击格子，移动到这里";
             if (hoverCellX >= 0 && !hoverOk)
@@ -586,16 +630,20 @@ Item {
                 doMove(nx, ny);
                 return;
             }
-            flashHint("不能跳到那里", 2);
+            flashHint(transitWhy(nx, ny), 2);
             return;
         }
 
         var cx = me.x + dx;
         var cy = me.y + dy;
         if (cx === op.x && cy === op.y) {
-            // 相邻的对方棋子：作为中转格
+            // 相邻的对方棋子：作为中转格（先确认直跳或斜跳至少有一个落点）
             if (edgeBlocked(me.x, me.y, cx, cy)) {
                 flashHint("中间有墙，不能越过对方", 2);
+                return;
+            }
+            if (!hasJumpTarget()) {
+                flashHint("对方棋子挡住了去路，无法跳过", 2);
                 return;
             }
             transit = true;
