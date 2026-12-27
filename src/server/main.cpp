@@ -140,6 +140,7 @@ int main(int argc, char *argv[]) {
       std::printf("  本机自测也可填 127.0.0.1:%u\n", port);
     }
     std::printf("按 Ctrl+C 停止服务器。\n");
+    std::printf("=======================\n");
     std::fflush(stdout);
   }
 
