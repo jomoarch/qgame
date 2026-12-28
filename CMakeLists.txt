@@ -41,10 +41,13 @@ else()
 endif()
 
 # gorisanson/quoridor-ai（MIT）的 C++ 直译：启发式 MCTS，进程内调用，无 Node 依赖。
+# 支持跨步搜索树复用与根并行多线程（std::thread）。
+find_package(Threads REQUIRED)
 add_library(qr_mcts STATIC
   third_party/quoridor-ai/quoridor_ai.cpp
 )
 target_include_directories(qr_mcts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/quoridor-ai)
+target_link_libraries(qr_mcts PUBLIC Threads::Threads)
 
 enable_testing()
 

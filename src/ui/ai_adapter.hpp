@@ -24,6 +24,10 @@ extern "C" {
 
 #include "game/quoridor.hpp"
 
+namespace qra {
+class AI;
+}
+
 namespace ai {
 
 struct EngineResult {
@@ -86,22 +90,27 @@ private:
   std::unique_ptr<qr_ai> ai_;
 };
 
-// 进程内调用 gorisanson/quoridor-ai 的 C++ 直译版（启发式 MCTS，无 Node 依赖）。
-// 每步新建一棵搜索树，按 50 批搜索以回报进度并响应 stop。
+// 进程内调用 gorisanson/quoridor-ai 的 C++ 直译版（启发式 MCTS，无 Node
+// 依赖）。 持有一个持久的
+// qra::AI：同一盘棋连续调用会复用上一棵搜索树，根并行多线程搜索。
 class MctsAi : public AiProvider {
 public:
   explicit MctsAi(int level = static_cast<int>(Level::Strong));
-  ~MctsAi() override = default;
+  ~MctsAi() override;
 
   EngineResult choose(const quoridor::Game &g, int seat) override;
   void stop() override { stopFlag_.store(true); }
   void clear_stop() override { stopFlag_.store(false); }
 
+  int level() const { return level_; }
+
 private:
   std::uint32_t next_seed();
 
+  int level_ = 0;
   int rollouts_;
   double uctConst_;
+  std::unique_ptr<qra::AI> engine_;
   std::atomic<bool> stopFlag_{false};
   std::uint32_t seedBase_ = 0;
   std::uint32_t seedCounter_ = 0;

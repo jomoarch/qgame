@@ -526,6 +526,8 @@ void GameBridge::startOffline(int kind) {
     return;
   }
   stopAi();
+  mctsEngine_.reset(); // 新开一局 / 重开：丢弃跨步复用的搜索树
+  aiProvider_ = nullptr;
   if (inRoom_)
     session_.leave_room();
 
@@ -579,6 +581,8 @@ void GameBridge::exitOffline() {
   if (offlineKind_ == 0)
     return;
   stopAi();
+  mctsEngine_.reset();
+  aiProvider_ = nullptr;
   aiSeat_ = -1;
   humanSeat_ = -1;
   offlineKind_ = 0;
@@ -614,7 +618,9 @@ void GameBridge::scheduleAi() {
     aiProvider_ = cEngine_.get();
     mctsEngine_.reset();
   } else {
-    mctsEngine_ = std::make_unique<ai::MctsAi>(aiLevel_);
+    // 同难度连续思考时保留 MctsAi 实例，让引擎复用上一棵搜索树；切换难度才重建
+    if (!mctsEngine_ || mctsEngine_->level() != aiLevel_)
+      mctsEngine_ = std::make_unique<ai::MctsAi>(aiLevel_);
     aiProvider_ = mctsEngine_.get();
   }
   aiBoardSnapshot_ = boardCopy_;

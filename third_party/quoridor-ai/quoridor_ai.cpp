@@ -1,11 +1,15 @@
 #include "quoridor_ai.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace qra {
@@ -107,6 +111,19 @@ Game Game::clone(const Game &g) {
   std::memset(c.probableValidNextWallsV, 0, sizeof(c.probableValidNextWallsV));
   c.probableValidNextWallsUpdated = false;
   return c;
+}
+
+bool Game::same_position(const Game &o) const {
+  if (turn_ != o.turn_ || winner != o.winner)
+    return false;
+  for (int i = 0; i < 2; ++i) {
+    if (board.pawns[i].position.row != o.board.pawns[i].position.row ||
+        board.pawns[i].position.col != o.board.pawns[i].position.col ||
+        board.pawns[i].numberOfLeftWalls != o.board.pawns[i].numberOfLeftWalls)
+      return false;
+  }
+  return std::memcmp(board.wallsH, o.board.wallsH, sizeof(board.wallsH)) == 0 &&
+         std::memcmp(board.wallsV, o.board.wallsV, sizeof(board.wallsV)) == 0;
 }
 
 void Game::set_turn(int t) {
@@ -1026,32 +1043,89 @@ WallLists valid_no_block_next_walls_disturb_path_of(Game &game,
   return out;
 }
 
-// AI.chooseProbableNextWall
-Move choose_probable_next_wall(Game &game, Rng &rng) {
+// 定向放墙（替换原 AI.chooseProbableNextWall 的均匀随机）：
+// 把双方当前最短路经过的边映射成「会挡住这条边的墙」位图，按
+// 「挡住对手最短路 +2、挡住自己最短路 -3」给候选墙打分，只在最高分里随机挑，
+// 并跳过会封死任一方路径的非法墙。返回 none 表示没有值得放的墙。
+Move choose_targeted_next_wall(Game &game, const Precomp caches[2],
+                               int turnPawnIndex, Rng &rng) {
   game.ensure_probable_valid_next_walls();
-  Move nextMoves[kW * kW * 2];
+
+  std::uint64_t oppH = 0, oppV = 0, selfH = 0, selfV = 0;
+  auto mark_path = [&](int pawnIndex, std::uint64_t &mh, std::uint64_t &mv) {
+    const Precomp &c = caches[pawnIndex];
+    const Pos &p = game.board.pawns[pawnIndex].position;
+    int cur = i9(p.row, p.col);
+    std::uint8_t nxt = c.next[cur];
+    int guard = 0;
+    while (nxt != 0xFF && guard++ < kN * kN) {
+      const int r = cur / 9, col = cur % 9;
+      const int nr = nxt / 9, nc = nxt % 9;
+      if (nr == r - 1) { // 上：H(r-1, col-1) / H(r-1, col)
+        if (r >= 1 && col >= 1)
+          mh |= 1ull << i8(r - 1, col - 1);
+        if (r >= 1 && col <= 7)
+          mh |= 1ull << i8(r - 1, col);
+      } else if (nr == r + 1) { // 下：H(r, col-1) / H(r, col)
+        if (r <= 7 && col >= 1)
+          mh |= 1ull << i8(r, col - 1);
+        if (r <= 7 && col <= 7)
+          mh |= 1ull << i8(r, col);
+      } else if (nc == col - 1) { // 左：V(r-1, col-1) / V(r, col-1)
+        if (col >= 1 && r >= 1)
+          mv |= 1ull << i8(r - 1, col - 1);
+        if (col >= 1 && r <= 7)
+          mv |= 1ull << i8(r, col - 1);
+      } else if (nc == col + 1) { // 右：V(r-1, col) / V(r, col)
+        if (col <= 7 && r >= 1)
+          mv |= 1ull << i8(r - 1, col);
+        if (col <= 7 && r <= 7)
+          mv |= 1ull << i8(r, col);
+      }
+      cur = nxt;
+      nxt = c.next[cur];
+    }
+  };
+  mark_path(1 - turnPawnIndex, oppH, oppV);
+  mark_path(turnPawnIndex, selfH, selfV);
+
+  Move best[kW * kW * 2];
   int count = 0;
-  for (int r = 0; r < kW; ++r)
-    for (int c = 0; c < kW; ++c)
-      if (game.probableValidNextWallsH[i8(r, c)])
-        nextMoves[count++] = Move::horizontal_wall(r, c);
-  for (int r = 0; r < kW; ++r)
-    for (int c = 0; c < kW; ++c)
-      if (game.probableValidNextWallsV[i8(r, c)])
-        nextMoves[count++] = Move::vertical_wall(r, c);
-  if (count == 0)
+  int bestScore = -1000000;
+  auto consider = [&](const Move &m, int bit, std::uint64_t om,
+                      std::uint64_t sm) {
+    const int oppHit = static_cast<int>((om >> bit) & 1ull);
+    const int selfHit = static_cast<int>((sm >> bit) & 1ull);
+    const int score = 2 * oppHit - 3 * selfHit;
+    if (score > bestScore) {
+      bestScore = score;
+      count = 0;
+      best[count++] = m;
+    } else if (score == bestScore && count < kW * kW * 2) {
+      best[count++] = m;
+    }
+  };
+  for (int r = 0; r < kW; ++r) {
+    for (int c = 0; c < kW; ++c) {
+      const int b = i8(r, c);
+      if (game.probableValidNextWallsH[b])
+        consider(Move::horizontal_wall(r, c), b, oppH, selfH);
+      if (game.probableValidNextWallsV[b])
+        consider(Move::vertical_wall(r, c), b, oppV, selfV);
+    }
+  }
+  if (count == 0 || bestScore < 0)
     return Move::none();
   int idx = rng.random_index(count);
-  while (!game.is_possible_next_move(nextMoves[idx])) {
-    // 等价 JS nextMoves.splice(idx, 1)：保序删除
+  while (!game.is_possible_next_move(best[idx])) {
     for (int k = idx; k + 1 < count; ++k)
-      nextMoves[k] = nextMoves[k + 1];
+      best[k] = best[k + 1];
     --count;
     if (count == 0)
       return Move::none();
     idx = rng.random_index(count);
   }
-  return nextMoves[idx];
+  return best[idx];
 }
 
 // ---------------------------------------------------------------- MCTS
@@ -1088,7 +1162,44 @@ public:
   }
 
   int total_num_of_simulations() const { return totalNumOfSimulations_; }
-  MNode *root() { return root_; }
+  MNode *root() const { return root_; }
+
+  // 跨步树复用：把「我方上一步 myLastMove → 对手应手」对应的孙节点提升为新根。
+  // 新局面与树中实际走法不一致（新开一局、悔棋等）时返回 false，由调用方重建。
+  bool advance_root(const Move &myLastMove, const Game &newGame) {
+    if (root_ == nullptr || myLastMove.is_none())
+      return false;
+    MNode *chosen = nullptr;
+    for (MNode *c : root_->children) {
+      if (c->move == myLastMove) {
+        chosen = c;
+        break;
+      }
+    }
+    if (chosen == nullptr)
+      return false;
+    Game afterMine = game_;
+    afterMine.do_move(myLastMove);
+    if (afterMine.winner != -1)
+      return false;
+    MNode *nextRoot = nullptr;
+    for (MNode *d : chosen->children) {
+      Game g2 = afterMine;
+      g2.do_move(d->move);
+      if (g2.same_position(newGame)) {
+        nextRoot = d;
+        break;
+      }
+    }
+    if (nextRoot == nullptr)
+      return false;
+    std::deque<MNode> fresh;
+    root_ = copy_subtree(nextRoot, nullptr, fresh);
+    arena_ = std::move(fresh);
+    game_ = Game::clone(newGame);
+    totalNumOfSimulations_ = 0;
+    return true;
+  }
 
   void search(int numOfSimulations) {
     MNode *currentNode = root_;
@@ -1179,6 +1290,23 @@ private:
     return n;
   }
 
+  // 把 src 为根的子树复制进 dst（保留访问数 / 胜场），返回新根。
+  static MNode *copy_subtree(MNode *src, MNode *parent,
+                             std::deque<MNode> &dst) {
+    dst.emplace_back();
+    MNode *n = &dst.back();
+    n->move = src->move;
+    n->parent = parent;
+    n->uctConst = src->uctConst;
+    n->numWins = src->numWins;
+    n->numSims = src->numSims;
+    n->isTerminal = src->isTerminal;
+    n->children.reserve(src->children.size());
+    for (MNode *c : src->children)
+      n->children.push_back(copy_subtree(c, n, dst));
+    return n;
+  }
+
   void add_child(MNode *parent, const Move &move) {
     parent->children.push_back(make_node(move, parent));
   }
@@ -1240,7 +1368,19 @@ private:
       const int pawnIndexOfTurn = simulationGame.pawn_index_of_turn();
       const Pawn &pawnOfTurn = simulationGame.pawn_of_turn();
 
-      if (rng_->next_double() < 0.7) {
+      // 放墙概率随双方到目标的最短距离差自适应：领先就快走，落后就多堵。
+      double wallProb = 0.3;
+      const double dSelf = cacheForPawns[pawnIndexOfTurn].distanceToGoal;
+      const double dOpp = cacheForPawns[1 - pawnIndexOfTurn].distanceToGoal;
+      if (std::isfinite(dSelf) && std::isfinite(dOpp)) {
+        wallProb = 0.3 - 0.1 * (dOpp - dSelf);
+        if (wallProb < 0.1)
+          wallProb = 0.1;
+        if (wallProb > 0.5)
+          wallProb = 0.5;
+      }
+
+      if (rng_->next_double() >= wallProb) {
         // 按最短路走一步
         pawnMoveFlag = false;
         Precomp &cache = cacheForPawns[pawnIndexOfTurn];
@@ -1280,8 +1420,9 @@ private:
         }
         simulationGame.move_pawn(nextPosition.row, nextPosition.col);
       } else if (!pawnMoveFlag && pawnOfTurn.numberOfLeftWalls > 0) {
-        // 放一面“候选墙”
-        const Move nextMove = choose_probable_next_wall(simulationGame, *rng_);
+        // 放一面定向候选墙（挡住对手最短路、尽量不挡自己）
+        const Move nextMove = choose_targeted_next_wall(
+            simulationGame, cacheForPawns, pawnIndexOfTurn, *rng_);
         if (!nextMove.is_none()) {
           simulationGame.do_move(nextMove);
           cacheForPawns[0].updated = false;
@@ -1342,58 +1483,223 @@ private:
 
 // ---------------------------------------------------------------- AI
 
-AI::AI(int numOfMCTSSimulations, double uctConst)
-    : numOfMCTSSimulations_(numOfMCTSSimulations), uctConst_(uctConst) {}
+struct AI::Impl {
+  struct Worker {
+    std::unique_ptr<MonteCarloTreeSearch> tree;
+    Rng rng;
+  };
+
+  int rollouts = 1;
+  double uctConst = 0.2;
+  int threads = 1;
+  std::vector<std::unique_ptr<Worker>> workers;
+  Move lastChosen = Move::none();
+  double lastWinRate = 0.0;
+  long lastElapsedMs = 0;
+  long lastReusedVisits = 0;
+  long lastSimulations = 0;
+};
+
+AI::AI(int numOfMCTSSimulations, double uctConst, int numThreads)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->rollouts = std::max(1, numOfMCTSSimulations);
+  impl_->uctConst = uctConst;
+  unsigned hw = std::thread::hardware_concurrency();
+  if (hw == 0)
+    hw = 1;
+  const int autoThreads = static_cast<int>(std::min(hw, 4u));
+  const int want = numThreads > 0 ? std::min(numThreads, 8) : autoThreads;
+  impl_->threads = std::max(1, want);
+}
+
+AI::~AI() = default;
+
+void AI::reset() {
+  impl_->workers.clear();
+  impl_->lastChosen = Move::none();
+  impl_->lastReusedVisits = 0;
+  impl_->lastSimulations = 0;
+}
+
+double AI::last_win_rate() const { return impl_->lastWinRate; }
+long AI::last_elapsed_ms() const { return impl_->lastElapsedMs; }
+int AI::num_threads() const { return impl_->threads; }
+long AI::last_reused_visits() const { return impl_->lastReusedVisits; }
+long AI::last_simulations() const { return impl_->lastSimulations; }
 
 Move AI::choose_next_move(Game game, std::uint32_t seed,
                           const std::atomic<bool> *stop,
                           const ProgressFn &progress) {
   const auto t0 = std::chrono::steady_clock::now();
-  Rng rng(seed);
-  lastWinRate_ = 0.0;
-  lastElapsedMs_ = 0;
+  Impl &im = *impl_;
+  im.lastWinRate = 0.0;
+  im.lastElapsedMs = 0;
+  im.lastReusedVisits = 0;
+  im.lastSimulations = 0;
   if (progress)
     progress(0.0);
+  if (stop && stop->load())
+    return Move::none();
 
-  // heuristic: 每方第一步尽量直走
+  Rng mainRng(seed ^ 0x5bd1e995u);
+
+  // heuristic: 每方第一步尽量直走（不搜索，直接返回）
   if (game.turn() < 2) {
     Pos nextPosition;
-    if (choose_shortest_path_next_pawn_position(game, rng, nextPosition)) {
+    if (choose_shortest_path_next_pawn_position(game, mainRng, nextPosition)) {
       const Pos cur = game.pawn_of_turn().position;
       if (nextPosition.col - cur.col == 0) {
-        lastWinRate_ = 1.0;
-        lastElapsedMs_ = static_cast<long>(
+        im.lastChosen = Move::pawn(nextPosition.row, nextPosition.col);
+        im.lastWinRate = 1.0;
+        im.lastElapsedMs = static_cast<long>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0)
                 .count());
         if (progress)
           progress(1.0);
-        return Move::pawn(nextPosition.row, nextPosition.col);
+        return im.lastChosen;
       }
     }
   }
 
-  MonteCarloTreeSearch mcts(game, uctConst_, &rng);
-
-  // 与原 Node CLI 一致：分 50 批搜索，批间可取消并回报进度
-  const int nSearch = 50;
-  const int nBatch = (numOfMCTSSimulations_ + nSearch - 1) / nSearch; // ceil
-  for (int i = 0; i < nSearch; ++i) {
-    if (stop && stop->load())
-      return Move::none();
-    mcts.search(nBatch);
-    if (progress)
-      progress(static_cast<double>(i + 1) / nSearch);
+  // 每条工作线程一棵独立搜索树：能复用上一棵树的子树就提为新根，否则重建。
+  const int K = im.threads;
+  if (static_cast<int>(im.workers.size()) != K)
+    im.workers.resize(static_cast<std::size_t>(K));
+  for (int i = 0; i < K; ++i) {
+    if (!im.workers[i])
+      im.workers[i] = std::make_unique<Impl::Worker>();
+    Impl::Worker &w = *im.workers[i];
+    w.rng.seed(seed + 0x9E3779B9u * static_cast<std::uint32_t>(i + 1));
+    if (w.tree) {
+      if (im.lastChosen.is_none() ||
+          !w.tree->advance_root(im.lastChosen, game)) {
+        w.tree.reset();
+      } else {
+        im.lastReusedVisits += w.tree->root() ? w.tree->root()->numSims : 0;
+      }
+    }
+    if (!w.tree)
+      w.tree =
+          std::make_unique<MonteCarloTreeSearch>(game, im.uctConst, &w.rng);
   }
-  if (stop && stop->load())
-    return Move::none();
 
-  MNode *best = mcts.max_sims_child(mcts.root());
+  // 根并行：把 rollouts 预算均分给各线程，每条线程独立搜索并上报进度。
+  // 总模拟次数保持与档位一致（约 rollouts），墙钟耗时约降为单线程的 1/K。
+  const int perWorkerRollouts = (im.rollouts + K - 1) / K;
+  const int nSearch = 50;
+  const int nBatch = (perWorkerRollouts + nSearch - 1) / nSearch; // ceil
+  std::unique_ptr<std::atomic<int>[]> prog(new std::atomic<int>[K]);
+  for (int i = 0; i < K; ++i)
+    prog[i].store(0);
+  std::mutex progMutex;
+  int lastReported = -1;
+
+  // 批间汇总各线程进度并回调（互斥串行化，回调可能从任意工作线程触发）。
+  auto reportProgress = [&](int idx, int percent) {
+    prog[idx].store(percent);
+    if (!progress)
+      return;
+    std::lock_guard<std::mutex> lock(progMutex);
+    int sum = 0;
+    for (int i = 0; i < K; ++i)
+      sum += prog[i].load();
+    const int avg = sum / K;
+    if (avg != lastReported) {
+      lastReported = avg;
+      progress(static_cast<double>(avg) / 100.0);
+    }
+  };
+
+  auto runWorker = [&](int idx) {
+    MonteCarloTreeSearch &tree = *im.workers[idx]->tree;
+    for (int i = 0; i < nSearch; ++i) {
+      if (stop && stop->load())
+        break;
+      tree.search(nBatch);
+      reportProgress(idx, ((i + 1) * 100) / nSearch);
+    }
+  };
+
+  if (K == 1) {
+    runWorker(0); // 单线程直接跑，省去线程创建开销
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(K));
+    for (int i = 0; i < K; ++i)
+      pool.emplace_back(runWorker, i);
+    for (std::thread &t : pool)
+      t.join();
+  }
+
+  if (stop && stop->load()) {
+    im.lastChosen = Move::none();
+    im.lastElapsedMs =
+        static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count());
+    return Move::none();
+  }
+
+  long totalSims = 0;
+  for (int i = 0; i < K; ++i)
+    totalSims += im.workers[i]->tree->total_num_of_simulations();
+  im.lastSimulations = totalSims;
+
+  // 汇总各树根子节点的访问数与胜场：同一着法把各线程统计相加。
+  struct Agg {
+    Move move;
+    long sims = 0;
+    long wins = 0;
+  };
+  std::vector<Agg> agg;
+  auto addAgg = [&](const Move &mv, int sims, int wins) {
+    if (sims <= 0)
+      return;
+    for (Agg &a : agg) {
+      if (a.move == mv) {
+        a.sims += sims;
+        a.wins += wins;
+        return;
+      }
+    }
+    agg.push_back({mv, sims, wins});
+  };
+  for (int i = 0; i < K; ++i) {
+    MNode *root = im.workers[i]->tree->root();
+    if (root == nullptr)
+      continue;
+    for (MNode *c : root->children)
+      addAgg(c->move, c->numSims, c->numWins);
+  }
+  auto moveLess = [](const Move &a, const Move &b) {
+    if (a.type != b.type)
+      return static_cast<int>(a.type) < static_cast<int>(b.type);
+    if (a.row != b.row)
+      return a.row < b.row;
+    return a.col < b.col;
+  };
+  const Agg *best = nullptr;
+  for (const Agg &a : agg) {
+    if (best == nullptr || a.sims > best->sims ||
+        (a.sims == best->sims && a.wins > best->wins) ||
+        (a.sims == best->sims && a.wins == best->wins &&
+         moveLess(a.move, best->move)))
+      best = &a;
+  }
   Move bestMove = best ? best->move : Move::none();
-  const double winRate =
-      best && best->numSims > 0
-          ? static_cast<double>(best->numWins) / best->numSims
-          : 0.0;
+  double winRate = 0.0;
+  if (best && best->sims > 0)
+    winRate = static_cast<double>(best->wins) / static_cast<double>(best->sims);
+  if (bestMove.is_none()) {
+    // 极端兜底（模拟数太少导致根未展开）：任取一个合法走子
+    const std::vector<Pos> nextPositions = valid_next_position_tuples(game);
+    if (nextPositions.empty())
+      return Move::none();
+    const Pos chosen = nextPositions[static_cast<std::size_t>(
+        mainRng.random_index(static_cast<int>(nextPositions.size())))];
+    bestMove = Move::pawn(chosen.row, chosen.col);
+  }
 
   // heuristic: 开局前段或胜率过低时，若最佳着法是走子则限制在最短路里
   if (((game.turn() < 6 && game.pawn_of_turn().position.col == 4) ||
@@ -1401,7 +1707,7 @@ Move AI::choose_next_move(Game game, std::uint32_t seed,
       bestMove.type == MoveType::Pawn) {
     bool rightMove = false;
     const std::vector<Pos> nextPositions =
-        choose_shortest_path_next_pawn_positions_thoroughly(game, rng);
+        choose_shortest_path_next_pawn_positions_thoroughly(game, mainRng);
     for (const Pos &np : nextPositions) {
       if (bestMove.row == np.row && bestMove.col == np.col) {
         rightMove = true;
@@ -1410,7 +1716,7 @@ Move AI::choose_next_move(Game game, std::uint32_t seed,
     }
     if (!rightMove && !nextPositions.empty()) {
       const Pos chosen = nextPositions[static_cast<std::size_t>(
-          rng.random_index(static_cast<int>(nextPositions.size())))];
+          mainRng.random_index(static_cast<int>(nextPositions.size())))];
       bestMove = Move::pawn(chosen.row, chosen.col);
     }
   }
@@ -1418,28 +1724,29 @@ Move AI::choose_next_move(Game game, std::uint32_t seed,
   // heuristic: 常见开局
   const Pos notTurnPos = game.pawn_of_not_turn().position;
   if (game.turn() < 5 && notTurnPos.col == 4 && notTurnPos.row == 6 &&
-      rng.next_double() < 0.5) {
+      mainRng.next_double() < 0.5) {
     const Move bestMoves[4] = {
         Move::horizontal_wall(5, 3),
         Move::horizontal_wall(5, 4),
         Move::vertical_wall(4, 3),
         Move::vertical_wall(4, 4),
     };
-    bestMove = bestMoves[rng.random_index(4)];
+    bestMove = bestMoves[mainRng.random_index(4)];
   }
   if (game.turn() < 5 && notTurnPos.col == 4 && notTurnPos.row == 2 &&
-      rng.next_double() < 0.5) {
+      mainRng.next_double() < 0.5) {
     const Move bestMoves[4] = {
         Move::horizontal_wall(2, 3),
         Move::horizontal_wall(2, 4),
         Move::vertical_wall(3, 3),
         Move::vertical_wall(3, 4),
     };
-    bestMove = bestMoves[rng.random_index(4)];
+    bestMove = bestMoves[mainRng.random_index(4)];
   }
 
-  lastWinRate_ = winRate;
-  lastElapsedMs_ =
+  im.lastChosen = bestMove;
+  im.lastWinRate = winRate;
+  im.lastElapsedMs =
       static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count());

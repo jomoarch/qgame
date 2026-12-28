@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace qra {
 
@@ -102,6 +103,8 @@ struct Game {
 
   // 等价 JS Game.clone：完整复制，但丢弃 probableValidNextWalls 缓存。
   static Game clone(const Game &g);
+  // 只比较会影响行棋的状态（棋子位置、剩余墙、已放墙、手数与胜负），忽略各类缓存。
+  bool same_position(const Game &o) const;
 
   int turn() const { return turn_; }
   void set_turn(int t);
@@ -160,28 +163,43 @@ private:
   bool dfs_path(int row, int col, int goalRow, std::uint8_t *visited) const;
 };
 
-// 启发式 MCTS，对应 ai.js 的 AI 类。
-// choose_next_move 每次从新树开始搜索（与原 Node 子进程每步新建一棵树一致）；
-// stop 非空时可在另一线程置 true 取消（在批次间生效）。
+// 启发式 MCTS，对应 ai.js 的 AI 类，并在原版基础上强化了三处：
+//   1) 搜索树跨步复用：同一盘棋连续调用时，把「我方上一步 → 对手应手」对应的
+//      孙节点提升为新根，保留其整棵子树（树叶统计仍然有效）；
+//   2) 根并行：每个工作线程维护独立搜索树与 RNG，rollouts 预算均分到各线程，
+//      各自搜索后按根子节点的访问数 / 胜场汇总选出着法；
+//   3) rollout 定向放墙：只从能挡住对手最短路（并尽量不挡自己）的候选墙里选，
+//      放墙概率随双方到目标的最短距离差自适应（领先多走、落后多堵）。
 class AI {
 public:
   using ProgressFn = std::function<void(double)>;
 
-  AI(int numOfMCTSSimulations, double uctConst);
+  // numThreads <= 0 表示自动：取硬件线程数，最多 4 个。
+  explicit AI(int numOfMCTSSimulations, double uctConst, int numThreads = 0);
+  ~AI();
+  AI(const AI &) = delete;
+  AI &operator=(const AI &) = delete;
 
   // game 按值传入（内部会改缓存标志，但不改调用方棋盘）。
+  // stop 非空时可在另一线程置 true 取消（在批次间生效，所有工作线程都会停下）。
   Move choose_next_move(Game game, std::uint32_t seed,
                         const std::atomic<bool> *stop = nullptr,
                         const ProgressFn &progress = nullptr);
 
-  double last_win_rate() const { return lastWinRate_; }
-  long last_elapsed_ms() const { return lastElapsedMs_; }
+  // 丢弃缓存的搜索树（重开 / 换局时调用）。
+  void reset();
+
+  double last_win_rate() const;
+  long last_elapsed_ms() const;
+  int num_threads() const;
+  // 上一次 choose 中自上一棵树复用的根访问数（0 表示整棵重建）。
+  long last_reused_visits() const;
+  // 上一次 choose 实际完成的模拟次数（各工作线程之和）。
+  long last_simulations() const;
 
 private:
-  int numOfMCTSSimulations_;
-  double uctConst_;
-  double lastWinRate_ = 0.0;
-  long lastElapsedMs_ = 0;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 } // namespace qra

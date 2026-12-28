@@ -297,6 +297,74 @@ int main(int argc, char **argv) {
     }
   }
 
+  // 6. 搜索增强：跨步树复用、根并行预算、复用后着法仍合法
+  {
+    // 构造中局局面（引擎手数 >= 6，避开开局硬编码覆盖选着）
+    auto make_midgame = []() {
+      qra::Game g(true);
+      g.set_turn(1); // 座位 0（pawn1）先走
+      const int seq[][3] = {{1, 1, 4}, {1, 7, 4}, {1, 2, 4}, {1, 6, 4},
+                            {1, 3, 4}, {1, 5, 4}, {2, 3, 3}, {1, 4, 4}};
+      for (const auto &m : seq) {
+        qra::Move mv = m[0] == 1 ? qra::Move::pawn(m[1], m[2])
+                                 : qra::Move::horizontal_wall(m[1], m[2]);
+        if (!g.do_move(mv, true))
+          return qra::Game(true);
+      }
+      return g;
+    };
+
+    const int kRollouts = 1200;
+    qra::AI ai(kRollouts, 0.2);
+    const int K = ai.num_threads();
+    CHECK(K >= 1 && K <= 4);
+
+    qra::Game g = make_midgame();
+    CHECK(g.winner == -1);
+    CHECK(g.turn() >= 6);
+    const qra::Move m1 = ai.choose_next_move(g, 12345u);
+    CHECK(!m1.is_none());
+    CHECK(g.do_move(m1, true));
+    // 根并行：总模拟预算按线程均分，实际完成次数仍与档位同量级
+    CHECK(ai.last_simulations() >= kRollouts);
+    CHECK(ai.last_simulations() <= kRollouts + K * 50);
+    CHECK(ai.last_reused_visits() == 0); // 首次建树
+
+    // 对手应一步合法走子（根展开时所有合法走子都会成为子节点）
+    qra::Game tmp = g;
+    tmp.ensure_valid_next_positions();
+    qra::Move reply = qra::Move::none();
+    for (int r = 0; r < 9 && reply.is_none(); ++r)
+      for (int c = 0; c < 9; ++c)
+        if (tmp.validNextPositions[r * 9 + c]) {
+          reply = qra::Move::pawn(r, c);
+          break;
+        }
+    CHECK(!reply.is_none());
+    CHECK(g.do_move(reply, true));
+
+    const qra::Move m2 = ai.choose_next_move(g, 54321u);
+    CHECK(!m2.is_none());
+    CHECK(g.is_possible_next_move(m2));
+    CHECK(ai.last_reused_visits() > 0); // 应命中上一步的子树
+    CHECK(ai.last_simulations() >= kRollouts);
+
+    // 换一局全新棋不应误用旧树
+    qra::Game fresh(true);
+    fresh.set_turn(1);
+    const qra::Move m3 = ai.choose_next_move(fresh, 777u);
+    CHECK(!m3.is_none());
+    CHECK(ai.last_reused_visits() == 0);
+
+    // reset 后同样从零建树
+    qra::Game g2 = make_midgame();
+    ai.reset();
+    const qra::Move m4 = ai.choose_next_move(g2, 999u);
+    CHECK(!m4.is_none());
+    CHECK(ai.last_reused_visits() == 0);
+    CHECK(g2.do_move(m4, true));
+  }
+
   std::printf("test_ai_adapter: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

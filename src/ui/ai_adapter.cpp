@@ -77,13 +77,18 @@ void EngineAi::clear_stop() { qr_ai_clear_stop(ai_.get()); }
 void EngineAi::set_time_ms(long ms) { ai_->time_ms = ms; }
 void EngineAi::set_threads(int n) { ai_->threads = n; }
 
-MctsAi::MctsAi(int level) {
-  const LevelInfo &info = level_info(level);
+MctsAi::MctsAi(int level)
+    : level_(level < 0 || level >= kLevelCount ? static_cast<int>(Level::Strong)
+                                               : level) {
+  const LevelInfo &info = level_info(level_);
   rollouts_ = info.rollouts;
   uctConst_ = info.uctConst;
+  engine_ = std::make_unique<qra::AI>(rollouts_, uctConst_);
   seedBase_ = static_cast<std::uint32_t>(
       std::chrono::steady_clock::now().time_since_epoch().count());
 }
+
+MctsAi::~MctsAi() = default;
 
 std::uint32_t MctsAi::next_seed() {
   seedCounter_ += 0x9E3779B9u;
@@ -116,9 +121,8 @@ EngineResult MctsAi::choose(const quoridor::Game &g, int seat) {
   if (eg.pawn_index_of_turn() != 1 - seat)
     return res;
 
-  qra::AI engine(rollouts_, uctConst_);
-  const qra::Move mv = engine.choose_next_move(
-      eg, next_seed(), &stopFlag_, [this](double p) {
+  const qra::Move mv =
+      engine_->choose_next_move(eg, next_seed(), &stopFlag_, [this](double p) {
         if (progressCb_)
           progressCb_(p);
       });
@@ -133,8 +137,8 @@ EngineResult MctsAi::choose(const quoridor::Game &g, int seat) {
   } else {
     act = quoridor::Action::wall(mv.col, mv.row, 1);
   }
-  res.elapsedMs = engine.last_elapsed_ms();
-  res.winRatePct = static_cast<int>(engine.last_win_rate() * 100);
+  res.elapsedMs = engine_->last_elapsed_ms();
+  res.winRatePct = static_cast<int>(engine_->last_win_rate() * 100);
   if (!g.is_legal(seat, act)) {
     // 兜底：原版“常见开局”启发式不看墙是否已存在，极少数局面可能给出
     // 非法墙；此时退化为内核的合法走子，避免电脑卡住。
