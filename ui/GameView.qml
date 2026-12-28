@@ -15,7 +15,7 @@ Item {
     readonly property bool isVsAi: game.offlineKind === 2
 
     readonly property string rulesText: {
-        var lead = isVsAi ? ("人机对战：你与电脑轮流操作，每局先手随机决定；当前难度「" + game.aiLevelName + "」，可在侧栏切换（入门/普通使用内置引擎，强/大师使用 MCTS 引擎）。\n") : isLocal2P ? "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" : "";
+        var lead = isVsAi ? ("人机对战：你与电脑轮流操作，每局先手随机决定；当前难度「" + game.aiLevelName + "」，可在侧栏切换（入门使用内置引擎，普通/强/大师使用 MCTS 引擎）。\n") : isLocal2P ? "本地双人：两人共用同一页面轮流操作，蓝方 / 橙方按当前回合高亮，键位作用相同（棋盘不翻转）。\n" : "";
         var seats = isLocal2P ? "蓝墙 = 蓝方，橙墙 = 橙方" : "蓝墙 = 座位 1，橙墙 = 座位 2";
         if (compactSide)
             return "规则：9×9 棋盘，每人 10 面墙，先到对侧底线者胜。\n操作：空格切换「走子 / 放墙」，T 切横竖；" + seats + "；" + (isOffline ? "重开随机先手。" : "认输单方生效，重开需双方确认。");

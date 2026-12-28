@@ -40,11 +40,17 @@ else()
   target_link_libraries(qr_engine PUBLIC pthread)
 endif()
 
+# gorisanson/quoridor-ai（MIT）的 C++ 直译：启发式 MCTS，进程内调用，无 Node 依赖。
+add_library(qr_mcts STATIC
+  third_party/quoridor-ai/quoridor_ai.cpp
+)
+target_include_directories(qr_mcts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/quoridor-ai)
+
 enable_testing()
 
 add_executable(test_ai_adapter tests/test_ai_adapter.cpp src/ui/ai_adapter.cpp)
 target_include_directories(test_ai_adapter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(test_ai_adapter PRIVATE qgame_core qr_engine Qt6::Core)
+target_link_libraries(test_ai_adapter PRIVATE qgame_core qr_engine qr_mcts Qt6::Core)
 add_test(NAME test_ai_adapter COMMAND test_ai_adapter)
 
 add_executable(test_kernel tests/test_kernel.cpp)
@@ -90,7 +96,7 @@ if(QGAME_BUILD_UI)
         ui/SettingsDialog.qml
         ui/CreateRoomDialog.qml
     )
-    target_link_libraries(qgame_ui PRIVATE qgame_core qr_engine Qt6::Quick)
+    target_link_libraries(qgame_ui PRIVATE qgame_core qr_engine qr_mcts Qt6::Quick)
     # Windows GUI 子系统：双击不弹出黑色控制台窗口（无控制台可跟随界面）。
     set_target_properties(qgame_ui PROPERTIES WIN32_EXECUTABLE TRUE MACOSX_BUNDLE FALSE)
 
@@ -118,7 +124,7 @@ if(QGAME_BUILD_UI)
           ui/CreateRoomDialog.qml
       )
       target_include_directories(test_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-      target_link_libraries(test_ui PRIVATE qgame_core qr_engine Qt6::Quick Qt6::Test)
+      target_link_libraries(test_ui PRIVATE qgame_core qr_engine qr_mcts Qt6::Quick Qt6::Test)
       set_target_properties(test_ui PROPERTIES WIN32_EXECUTABLE FALSE MACOSX_BUNDLE FALSE)
       add_test(NAME test_ui COMMAND test_ui)
       # 离屏 + 软件渲染即可跑通（无需真实显示器）；把 Qt 的 bin 目录加到 PATH，

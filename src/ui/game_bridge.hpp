@@ -64,7 +64,6 @@ class GameBridge : public QObject {
                  aiLevelChanged) // 0 入门 / 1 普通 / 2 强 / 3 大师
   Q_PROPERTY(QString aiLevelName READ aiLevelName NOTIFY aiLevelChanged)
   Q_PROPERTY(double aiProgress READ aiProgress NOTIFY aiProgressChanged)
-  Q_PROPERTY(bool aiMctsAvailable READ aiMctsAvailable CONSTANT)
   Q_PROPERTY(bool started READ started NOTIFY roomChanged)
   Q_PROPERTY(QString seat0Name READ seat0Name NOTIFY roomChanged)
   Q_PROPERTY(QString seat1Name READ seat1Name NOTIFY roomChanged)
@@ -99,7 +98,6 @@ public:
   int aiLevel() const { return aiLevel_; }
   QString aiLevelName() const;
   double aiProgress() const { return aiProgress_; }
-  bool aiMctsAvailable() const { return ai::MctsAi::available(); }
   bool started() const { return started_; }
   QString seat0Name() const { return seat0Name_; }
   QString seat1Name() const { return seat1Name_; }
@@ -194,7 +192,6 @@ private:
   bool aiBusy_ = false;
   int aiLevel_ = 2; // 默认「强」（20k rollouts）
   double aiProgress_ = 0.0;
-  bool aiFallbackWarned_ = false;
 
   struct ServerEntry {
     QString address;

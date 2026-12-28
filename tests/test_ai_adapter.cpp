@@ -1,5 +1,9 @@
-// 第三方引擎（third_party/quoridor）与本项目内核的规则对拍 + AI 选着测试。
+// 第三方引擎与本项目内核的规则对拍 + AI 选着测试：
+//   * scascino404/quoridor（C，third_party/quoridor）
+//   * gorisanson/quoridor-ai（C++ 直译，third_party/quoridor-ai）
 #include "ui/ai_adapter.hpp"
+
+#include "quoridor_ai.hpp"
 
 #include <QCoreApplication>
 
@@ -83,6 +87,85 @@ static bool compare_rules(const Game &g, int seat) {
   return true;
 }
 
+// 用内核历史重建直译版引擎局面（与 MctsAi::choose 相同映射），供规则对拍。
+static bool build_qra(const Game &g, qra::Game &out) {
+  const int ply = g.ply();
+  const int firstSeat = (g.turn() - (ply % 2) + 2) % 2;
+  qra::Game eg(true);
+  eg.set_turn(1 - firstSeat);
+  for (const Action &a : g.history()) {
+    qra::Move m;
+    if (a.type == OpType::Move)
+      m = qra::Move::pawn(a.y, a.x);
+    else if (a.type == OpType::Wall)
+      m = a.dir == 0 ? qra::Move::horizontal_wall(a.y, a.x)
+                     : qra::Move::vertical_wall(a.y, a.x);
+    else
+      return false;
+    if (!eg.do_move(m, true))
+      return false;
+  }
+  out = eg;
+  return true;
+}
+
+// 比对规则层：直译版引擎的走子落点 / 合法墙 与内核完全一致。
+static bool compare_rules_qra(const Game &g, int seat) {
+  qra::Game qg;
+  if (!build_qra(g, qg))
+    return false;
+  if (qg.pawn_index_of_turn() != 1 - seat)
+    return false;
+
+  std::vector<Pos> mine = g.legal_moves(seat);
+  qg.ensure_valid_next_positions();
+  std::vector<std::pair<int, int>> theirs;
+  for (int r = 0; r < 9; ++r)
+    for (int c = 0; c < 9; ++c)
+      if (qg.validNextPositions[r * 9 + c])
+        theirs.push_back({c, r});
+  if (mine.size() != theirs.size()) {
+    std::printf("qra pawn count mismatch seat=%d: qra=%zu mine=%zu\n", seat,
+                theirs.size(), mine.size());
+    return false;
+  }
+  for (const auto &p : theirs) {
+    auto it = std::find_if(mine.begin(), mine.end(), [&](const Pos &q) {
+      return q.x == p.first && q.y == p.second;
+    });
+    if (it == mine.end())
+      return false;
+    mine.erase(it);
+  }
+
+  std::vector<std::string> ewalls, mwalls;
+  // 直译版引擎只有在行棋方还有墙时才把墙作为候选（与内核“没墙了”一致）
+  const bool qHasWalls = qg.pawn_of_turn().numberOfLeftWalls > 0;
+  for (int r = 0; r < 8 && qHasWalls; ++r) {
+    for (int c = 0; c < 8; ++c) {
+      if (qg.validNextWallsH[r * 8 + c] &&
+          qg.test_if_exist_paths_after_horizontal_wall(r, c))
+        ewalls.push_back(key(c, r, 0));
+      if (qg.validNextWallsV[r * 8 + c] &&
+          qg.test_if_exist_paths_after_vertical_wall(r, c))
+        ewalls.push_back(key(c, r, 1));
+    }
+  }
+  for (int x = 0; x < 8; ++x)
+    for (int y = 0; y < 8; ++y)
+      for (int d = 0; d < 2; ++d)
+        if (g.can_place_wall(seat, x, y, d))
+          mwalls.push_back(key(x, y, d));
+  std::sort(ewalls.begin(), ewalls.end());
+  std::sort(mwalls.begin(), mwalls.end());
+  if (ewalls != mwalls) {
+    std::printf("qra wall mismatch seat=%d: qra=%zu mine=%zu\n", seat,
+                ewalls.size(), mwalls.size());
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
   // 1. 开局：3 个走子 + 128 个墙 = 131
@@ -91,6 +174,7 @@ int main(int argc, char **argv) {
     qr_game eg;
     CHECK(ai::to_engine(g, 0, eg));
     CHECK(compare_rules(g, 0));
+    CHECK(compare_rules_qra(g, 0));
     qr_move all[QR_MAX_MOVES];
     CHECK(qr_legal_moves(&eg, all) == 131);
     // seat 1 视角：内核 can_place_wall 要求轮到本方，先用 set_turn 换行动方
@@ -98,6 +182,7 @@ int main(int argc, char **argv) {
     CHECK(g1.load_snapshot(g.snapshot()));
     CHECK(g1.set_turn(1));
     CHECK(compare_rules(g1, 1));
+    CHECK(compare_rules_qra(g1, 1));
   }
 
   // 2. 随机对局 80 步逐手对拍：走子、跳跃、墙重叠/交叉/封死判定完全一致
@@ -107,6 +192,7 @@ int main(int argc, char **argv) {
     for (int step = 0; step < 80 && g.status() == Status::Playing; ++step) {
       const int seat = g.turn();
       CHECK(compare_rules(g, seat));
+      CHECK(compare_rules_qra(g, seat));
       std::vector<Action> legal;
       for (const Pos &p : g.legal_moves(seat))
         legal.push_back(Action::move(p.x, p.y));
@@ -149,7 +235,7 @@ int main(int argc, char **argv) {
     CHECK(g.is_legal(1, r.action));
   }
 
-  // 4. 内核历史与 gorisanson/quoridor-ai 的 Node CLI 对拍
+  // 4. 内核历史访问（供引擎重放）
   {
     Game g;
     CHECK(g.ply() == 0);
@@ -161,18 +247,23 @@ int main(int argc, char **argv) {
     CHECK(g.history()[0].type == OpType::Move);
     CHECK(g.history()[1].type == OpType::Wall);
   }
-  if (ai::MctsAi::available()) {
+
+  // 5. gorisanson/quoridor-ai 的 C++ 直译版 MCTS：选着、进度、取消与恢复
+  {
     CHECK(std::strcmp(ai::level_info(0).name, "入门") == 0);
     CHECK(ai::level_info(3).rollouts == 60000);
-    ai::MctsAi mcts(0); // 入门：2500 rollouts，测试足够快
+    ai::MctsAi mcts(0); // 2500 rollouts，测试足够快
     int progressCalls = 0;
     double lastProgress = 0.0;
+    bool sawMidProgress = false;
     mcts.set_progress_callback([&](double p) {
       ++progressCalls;
       lastProgress = p;
+      if (p > 0.0 && p < 1.0)
+        sawMidProgress = true;
     });
 
-    // 座位 0 先手（历史为空）
+    // 座位 0 先手（历史为空，走开局直行启发式）
     {
       Game g;
       const auto r = mcts.choose(g, 0);
@@ -181,7 +272,7 @@ int main(int argc, char **argv) {
       CHECK(progressCalls > 0);
       CHECK(lastProgress == 1.0);
     }
-    // 座位 1 先手 + 已放墙的中局重放
+    // 座位 1 先手 + 已放墙的中局重放：完整跑 2500 次模拟并回报中间进度
     {
       Game g;
       CHECK(g.set_turn(1));
@@ -189,10 +280,12 @@ int main(int argc, char **argv) {
       CHECK(g.apply(0, Action::move(4, 1)));
       CHECK(g.apply(1, Action::wall(3, 3, 0)));
       CHECK(g.turn() == 0);
+      sawMidProgress = false;
       mcts.clear_stop();
       const auto r = mcts.choose(g, 0);
       CHECK(r.ok);
       CHECK(g.is_legal(0, r.action));
+      CHECK(sawMidProgress);
     }
     // 取消搜索：立即返回失败，不落子
     {
@@ -202,8 +295,6 @@ int main(int argc, char **argv) {
       CHECK(!r.ok);
       mcts.clear_stop();
     }
-  } else {
-    std::printf("test_ai_adapter: Node/MCTS runtime unavailable, skipped\n");
   }
 
   std::printf("test_ai_adapter: %d checks, %d failed\n", g_checks, g_fail);

@@ -605,11 +605,8 @@ void GameBridge::scheduleAi() {
       boardCopy_.turn() != aiSeat_)
     return;
   stopAi();
-  if (aiLevel_ == 0 || !ai::MctsAi::available()) {
-    if (aiLevel_ > 0 && !aiFallbackWarned_) {
-      aiFallbackWarned_ = true;
-      emit toast(QStringLiteral("未找到 Node/MCTS 运行时，已回退内置引擎"));
-    }
+  if (aiLevel_ == 0) {
+    // 入门档：内置 C 引擎（alpha-beta），其余档为进程内 C++ MCTS
     if (!cEngine_) {
       cEngine_ = std::make_unique<ai::EngineAi>(
           static_cast<unsigned long>(QRandomGenerator::global()->generate()));

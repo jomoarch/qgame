@@ -1,13 +1,8 @@
 #include "ui/ai_adapter.hpp"
 
-#include <QCoreApplication>
-#include <QDateTime>
-#include <QDir>
-#include <QFileInfo>
-#include <QProcess>
-#include <QStandardPaths>
+#include <chrono>
 
-#include "common/json.hpp"
+#include "quoridor_ai.hpp"
 
 namespace ai {
 
@@ -82,142 +77,74 @@ void EngineAi::clear_stop() { qr_ai_clear_stop(ai_.get()); }
 void EngineAi::set_time_ms(long ms) { ai_->time_ms = ms; }
 void EngineAi::set_threads(int n) { ai_->threads = n; }
 
-bool MctsAi::resolve_runtime(QString &nodeProgram, QString &scriptPath) {
-  const QString appDir = QCoreApplication::applicationDirPath();
-  const QStringList scripts = {
-      QDir(appDir).filePath(QStringLiteral("ai/ai_cli.js")),
-      QDir(appDir).filePath(
-          QStringLiteral("../third_party/quoridor-ai/ai_cli.js")),
-  };
-  for (const QString &s : scripts) {
-    if (QFileInfo::exists(s)) {
-      scriptPath = s;
-      break;
-    }
-  }
-  if (scriptPath.isEmpty())
-    return false;
-  const QString bundled = QDir(appDir).filePath(QStringLiteral("ai/node.exe"));
-  if (QFileInfo::exists(bundled)) {
-    nodeProgram = bundled;
-    return true;
-  }
-  nodeProgram = QStandardPaths::findExecutable(QStringLiteral("node"));
-  return !nodeProgram.isEmpty();
-}
-
-bool MctsAi::available() {
-  QString node, script;
-  return resolve_runtime(node, script);
-}
-
 MctsAi::MctsAi(int level) {
   const LevelInfo &info = level_info(level);
   rollouts_ = info.rollouts;
   uctConst_ = info.uctConst;
+  seedBase_ = static_cast<std::uint32_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+std::uint32_t MctsAi::next_seed() {
+  seedCounter_ += 0x9E3779B9u;
+  return seedBase_ + seedCounter_;
 }
 
 EngineResult MctsAi::choose(const quoridor::Game &g, int seat) {
   EngineResult res;
-  QString node, script;
-  if (!resolve_runtime(node, script))
+  if (stopFlag_.load())
     return res;
 
+  // 把内核 history 重放进直译版引擎（与原 Node CLI 的 buildGame 完全对应）
   const int ply = g.ply();
   const int firstSeat = (g.turn() - (ply % 2) + 2) % 2;
-  json::Value cmd = json::Value::object();
-  cmd["cmd"] = "choose";
-  cmd["rollouts"] = rollouts_;
-  cmd["uctConst"] = uctConst_;
-  cmd["firstSeat"] = firstSeat;
-  cmd["seat"] = seat;
-  json::Value hist = json::Value::array();
-  for (const quoridor::Action &a : g.history())
-    hist.push(a.to_json());
-  cmd["history"] = std::move(hist);
-
-  if (progressCb_)
-    progressCb_(0.0);
-  QProcess proc;
-  proc.setProcessChannelMode(QProcess::SeparateChannels);
-  proc.start(node, QStringList{script});
-  if (!proc.waitForStarted(5000))
-    return res;
-  proc.write(QByteArray::fromStdString(cmd.dump() + "\n"));
-  proc.closeWriteChannel();
-
-  QByteArray buffer;
-  const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 90000;
-  bool done = false;
-  while (QDateTime::currentMSecsSinceEpoch() < deadline) {
-    if (stopFlag_.load()) {
-      proc.write(QByteArray("{\"cmd\":\"stop\"}\n"));
-      proc.waitForBytesWritten(200);
-      if (!proc.waitForFinished(200)) {
-        proc.kill();
-        proc.waitForFinished(1000);
-      }
+  qra::Game eg(true);
+  eg.set_turn(1 - firstSeat);
+  for (const quoridor::Action &a : g.history()) {
+    qra::Move m;
+    if (a.type == quoridor::OpType::Move) {
+      m = qra::Move::pawn(a.y, a.x);
+    } else if (a.type == quoridor::OpType::Wall) {
+      m = a.dir == 0 ? qra::Move::horizontal_wall(a.y, a.x)
+                     : qra::Move::vertical_wall(a.y, a.x);
+    } else {
       return res;
     }
-    if (!proc.waitForReadyRead(100)) {
-      if (proc.state() == QProcess::NotRunning)
-        break;
-      continue;
-    }
-    buffer.append(proc.readAllStandardOutput());
-    int idx = -1;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const std::string line(buffer.left(idx).constData(),
-                             static_cast<std::size_t>(idx));
-      buffer.remove(0, idx + 1);
-      if (line.empty())
-        continue;
-      json::Value v;
-      if (!json::Value::parse(line, v))
-        continue;
-      const std::string type = v.at("type").as_string();
-      if (type == "progress") {
+    if (!eg.do_move(m, true) || eg.winner != -1)
+      return res;
+  }
+  if (eg.pawn_index_of_turn() != 1 - seat)
+    return res;
+
+  qra::AI engine(rollouts_, uctConst_);
+  const qra::Move mv = engine.choose_next_move(
+      eg, next_seed(), &stopFlag_, [this](double p) {
         if (progressCb_)
-          progressCb_(v.at("value").as_double(0.0));
-      } else if (type == "result") {
-        done = true;
-        if (v.at("ok").as_bool(false)) {
-          const json::Value &m = v.at("move");
-          // [[row,col],null,null] / [null,[row,col],null] /
-          // [null,null,[row,col]]
-          if (m.at(0).is_array()) {
-            const int x = static_cast<int>(m.at(0).at(1).as_int(0));
-            const int y = static_cast<int>(m.at(0).at(0).as_int(0));
-            res.action = quoridor::Action::move(x, y);
-          } else if (m.at(1).is_array()) {
-            const int x = static_cast<int>(m.at(1).at(1).as_int(0));
-            const int y = static_cast<int>(m.at(1).at(0).as_int(0));
-            res.action = quoridor::Action::wall(x, y, 0);
-          } else if (m.at(2).is_array()) {
-            const int x = static_cast<int>(m.at(2).at(1).as_int(0));
-            const int y = static_cast<int>(m.at(2).at(0).as_int(0));
-            res.action = quoridor::Action::wall(x, y, 1);
-          } else {
-            done = false;
-          }
-          if (done) {
-            res.elapsedMs = static_cast<long>(v.at("ms").as_int(0));
-            res.winRatePct =
-                static_cast<int>(v.at("winRate").as_double(0.0) * 100);
-            res.ok = g.is_legal(seat, res.action);
-          }
-        }
-      }
-    }
-    if (done)
-      break;
+          progressCb_(p);
+      });
+  if (stopFlag_.load() || mv.is_none())
+    return res;
+
+  quoridor::Action act;
+  if (mv.type == qra::MoveType::Pawn) {
+    act = quoridor::Action::move(mv.col, mv.row);
+  } else if (mv.type == qra::MoveType::HorizontalWall) {
+    act = quoridor::Action::wall(mv.col, mv.row, 0);
+  } else {
+    act = quoridor::Action::wall(mv.col, mv.row, 1);
   }
-  if (proc.state() != QProcess::NotRunning) {
-    proc.kill();
-    proc.waitForFinished(1000);
+  res.elapsedMs = engine.last_elapsed_ms();
+  res.winRatePct = static_cast<int>(engine.last_win_rate() * 100);
+  if (!g.is_legal(seat, act)) {
+    // 兜底：原版“常见开局”启发式不看墙是否已存在，极少数局面可能给出
+    // 非法墙；此时退化为内核的合法走子，避免电脑卡住。
+    const std::vector<quoridor::Pos> moves = g.legal_moves(seat);
+    if (moves.empty())
+      return res;
+    act = quoridor::Action::move(moves.front().x, moves.front().y);
   }
-  if (progressCb_)
-    progressCb_(1.0);
+  res.action = act;
+  res.ok = true;
   return res;
 }
 

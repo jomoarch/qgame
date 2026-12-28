@@ -822,6 +822,9 @@ private slots:
     QCOMPARE(bridge.mySeat(), 0);
     bool sawHumanFirst = false, sawAiFirst = false;
     for (int i = 0; i < 20; ++i) {
+      QVERIFY(bridge.restart());
+      // 重开返回时先手与思考状态已同步确定；C++ 引擎第一步直行极快，
+      // 所以必须在等待事件循环前采样，否则电脑先手的局面已经走完。
       const int t = bridge.board().value(QStringLiteral("turn")).toInt();
       if (t == bridge.mySeat()) {
         sawHumanFirst = true;
@@ -832,7 +835,6 @@ private slots:
         QVERIFY2(bridge.aiThinking(), "电脑先手时应自动开始思考");
         QVERIFY(!bridge.canAct());
       }
-      QVERIFY(bridge.restart());
       QTest::qWait(25);
     }
     QVERIFY2(sawHumanFirst && sawAiFirst,
@@ -1019,7 +1021,6 @@ private slots:
 
     QCOMPARE(bridge.aiLevel(), 2);
     QCOMPARE(bridge.aiLevelName(), QStringLiteral("强"));
-    QVERIFY2(bridge.aiMctsAvailable(), "应能找到 Node/MCTS 运行时");
 
     auto *lv3 =
         findByObjectName(win->contentItem(), QStringLiteral("aiLevelBtn3"));

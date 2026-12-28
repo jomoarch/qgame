@@ -32,8 +32,6 @@ set "ROOT=%~dp0"
 if not "%ROOT:~-2%"==":\" if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "BUILD_DIR=%ROOT%\build-ui"
 set "DIST_DIR=%ROOT%\dist\qgame_ui"
-set "AI_DIST_DIR=%DIST_DIR%\ai"
-set "AI_SRC_DIR=%ROOT%\third_party\quoridor-ai"
 set "UI_DIR=%ROOT%\ui"
 set "SFX_STUB=%ROOT%\tools\7zsfx\7zSD.sfx"
 set "SFX_CFG=%ROOT%\tools\7zsfx\sfx_config.txt"
@@ -150,15 +148,11 @@ if errorlevel 1 (
 )
 popd
 
-rem Bundle the MCTS engine (gorisanson/quoridor-ai) and a portable Node runtime
-rem so the standalone QGame.exe works without Node installed on the target PC.
-if not exist "%AI_DIST_DIR%" mkdir "%AI_DIST_DIR%"
-copy /y "%AI_SRC_DIR%\game.js" "%AI_DIST_DIR%\game.js" >nul
-copy /y "%AI_SRC_DIR%\ai.js" "%AI_DIST_DIR%\ai.js" >nul
-copy /y "%AI_SRC_DIR%\ai_cli.js" "%AI_DIST_DIR%\ai_cli.js" >nul
-copy /y "%AI_SRC_DIR%\LICENSE" "%AI_DIST_DIR%\LICENSE" >nul
-if errorlevel 1 goto fail
-if not exist "%AI_DIST_DIR%\node.exe" call :bundle_node
+rem Remove stale AI payload from older builds (Node runtime / JS scripts are no longer used).
+if exist "%DIST_DIR%\ai" (
+  echo   removing stale AI runtime directory %DIST_DIR%\ai
+  rmdir /s /q "%DIST_DIR%\ai"
+)
 
 rem ---- 5) build 7z self-extracting single file ----
 echo.
@@ -188,18 +182,6 @@ echo    server        : %DIST_DIR%\qgame_server.exe
 echo  Run: start qgame_server.exe 9000 first; then run QGame.exe
 echo       (single file) or qgame_ui.exe inside the dist folder.
 echo ============================================================
-exit /b 0
-
-:bundle_node
-for /f "delims=" %%N in ('where node.exe 2^>nul') do (
-  if not exist "%AI_DIST_DIR%\node.exe" (
-    echo   bundling Node runtime: %%N
-    copy /y "%%N" "%AI_DIST_DIR%\node.exe" >nul
-  )
-)
-if not exist "%AI_DIST_DIR%\node.exe" (
-  echo   WARNING: node.exe not found; MCTS levels will fall back to system Node / built-in engine
-)
 exit /b 0
 
 :fail
